@@ -4,26 +4,21 @@
 // Explosions, the Destruction toolgun mode, car crashes and bullets punch holes in the map's editor meshes
 // (MeshComponent). Terrain is left alone: it's a heightmap, far too coarse here (39 units a sample) to dig into.
 // Map meshes are open shells - faces nobody can see were deleted - so they can't be cut as solids one by one.
-// Instead each blast does two things:
+// Instead every hole does two things:
 //
-//  1. Clip: every map mesh the blast touches gets the blast's shape subtracted. The boolean's own "inside" faces
-//     are thrown away, because for an open shell the boolean can't know what's inside. What's left is the
-//     surface with a hole in it.
-//  2. Crater: the inside of the hole is built separately, from the blast shape turned inside out. Only the parts
-//     that are inside the world's solid volume are kept. The map as a whole is close to watertight even though
-//     its pieces aren't, so "inside" is answered with physics traces against it (see DestructionInsideTest).
-//     A blast that goes through a thin wall or floor gets no crater - just a hole.
+//  1. Cut: every map face the hole's volume reaches has the volume cut out of it (see Cutting). What's left
+//     is the surface with a hole in it - and anything layered behind it, or an older hole's lining, cut too.
+//  2. Line: the inside of the hole is added to the map mesh. A bullet hole's is a cone or a tube. A blast's is
+//     its shape turned inside out, kept only where it's inside the world's solid volume. The map as a whole is
+//     close to watertight even though its pieces aren't, so "inside" is answered with physics traces against
+//     it (see DestructionInsideTest). A blast that goes through a thin wall or floor gets no lining - just a hole.
 //
 // Networking:
-//  - The host decides blasts and sends everyone the same small message (position, radius, seed). Every machine
-//    cuts the map's meshes itself, with the same maths, so they all match.
-//  - Bullet holes are small enough that every machine also works out their lining, which goes into the map
-//    mesh that was hit - so they need no network objects and reach late joiners in the snapshot too.
-//  - Blast craters are built by the host only and network spawned. When a later blast cuts into one, the host
-//    replaces it with a new one, so nobody else ever edits them.
-//  - Players who join later get the cut map meshes in the scene snapshot and the craters as network objects,
-//    so they need nothing extra.
-//  - A map cleanup: the host sends everyone each map mesh as it was, and removes the craters.
+//  - The host decides every hole and sends everyone the same small message (position, size, seed). Every
+//    machine cuts and lines the map's meshes itself, with the same maths and the same traces of the same
+//    world, so they all match. Nothing is network spawned.
+//  - Players who join later get the cut map meshes in the scene snapshot, so they need nothing extra.
+//  - A map cleanup: the host sends everyone each map mesh as it was.
 //
 // This is a .csx script, which s&box runs with its own script compiler. It doesn't support everything C# does,
 // which is why the code below avoids: GameObjectSystem<T>, generics over its own types, tuples, static fields
@@ -38,11 +33,6 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	public const float ExplosionRadiusScale = 0.25f;
 	public const float MinRadius = 8f;
 	public const float MaxRadius = 128f;
-
-	/// <summary>
-	/// Tag on the crater meshes the host creates.
-	/// </summary>
-	public const string CraterTag = "destruction_crater";
 
 	/// <summary>
 	/// How long we're allowed to spend applying queued blasts each frame, in milliseconds. A blast that's
@@ -86,11 +76,6 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// Host: each map mesh as it was before its first cut, so a cleanup can put it back.
 	/// </summary>
 	readonly Dictionary<MeshComponent, string> _originals = new();
-
-	/// <summary>
-	/// Host: the craters it has spawned.
-	/// </summary>
-	readonly List<GameObject> _craters = new();
 
 	/// <summary>
 	/// How long the last blast's steps took, for tuning.
@@ -164,6 +149,35 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		using ( Rpc.FilterInclude( channel ) )
 			BroadcastEnabled( _enabled );
+
+		_joined.Add( channel );
+	}
+
+	/// <summary>
+	/// Host: players who just finished joining, still to be sent the meshes holes have changed.
+	/// </summary>
+	readonly List<Connection> _joined = new();
+
+	/// <summary>
+	/// Host: send someone who just joined every map mesh that's been cut, as it is now. Joining can take a
+	/// while, and the scene snapshot they loaded was taken when they started: holes made since then may have
+	/// reached them before it, after it, or not at all. This puts them right; anything after it arrives in
+	/// order. Waits for the host's own queue to empty, so nothing it has sent is missing from the meshes.
+	/// </summary>
+	void SyncJoined()
+	{
+		if ( _joined.Count == 0 || _pendingIds.Count > 0 ) return;
+
+		foreach ( var channel in _joined )
+		{
+			if ( channel is null || !channel.IsActive ) continue;
+			using ( Rpc.FilterInclude( channel ) )
+			{
+				foreach ( var entry in _originals )
+					if ( entry.Key.IsValid() ) SetMesh( entry.Key.GameObject.Id, Json.Serialize( entry.Key.Mesh ) );
+			}
+		}
+		_joined.Clear();
 	}
 
 	/// <summary>
@@ -204,7 +218,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	void ICleanupEvents.OnCleanup( int removedObjects, int restoredObjects ) => ResetWorld();
 
 	/// <summary>
-	/// Put every cut mesh back the way the map had it and remove the craters. Only the host knows them all -
+	/// Put every cut mesh back the way the map had it. Only the host knows them all -
 	/// someone who joined after a cut never saw the original - so it sends them to everyone.
 	/// </summary>
 	public void ResetWorld()
@@ -219,19 +233,18 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		foreach ( var entry in _originals )
 		{
-			if ( entry.Key.IsValid() ) RestoreMesh( entry.Key.GameObject.Id, entry.Value );
+			if ( entry.Key.IsValid() ) SetMesh( entry.Key.GameObject.Id, entry.Value );
 		}
 		_originals.Clear();
 		_baseFaces.Clear();
 		_holePosition.Clear(); _holeNormal.Clear(); _holeRadius.Clear(); _holeDepth.Clear(); _holeThickness.Clear(); _holeSeed.Clear();
-
-		foreach ( var go in _craters )
-			if ( go.IsValid() ) go.Destroy();
-		_craters.Clear();
 	}
 
+	/// <summary>
+	/// Replace a map mesh: with the map's own for a cleanup, or the host's for someone who just joined.
+	/// </summary>
 	[Rpc.Broadcast( NetFlags.HostOnly )]
-	static void RestoreMesh( Guid gameObjectId, string json )
+	static void SetMesh( Guid gameObjectId, string json )
 	{
 		var system = GetCurrent();
 		if ( system is null ) return;
@@ -257,17 +270,14 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		if ( system is null ) return;
 
 		long map = 0;
-		long craterSum = 0;
 		var meshes = 0;
-		var craters = 0;
 		foreach ( var mc in system.Scene.GetAllComponents<MeshComponent>() )
 		{
 			if ( !mc.IsValid() || mc.Mesh is null || !mc.Tags.Has( "world" ) ) continue;
-			var value = CountFaces( mc.Mesh ) * 31 + CountVertices( mc.Mesh );
-			if ( mc.Tags.Has( CraterTag ) ) { craters++; craterSum += value; }
-			else { meshes++; map += value; }
+			map += CountFaces( mc.Mesh ) * 31 + CountVertices( mc.Mesh );
+			meshes++;
 		}
-		Log.Info( $"WorldDestruction: [{label}] map checksum {map} over {meshes} meshes, craters {craters} checksum {craterSum}, {system._applied} blasts applied here" );
+		Log.Info( $"WorldDestruction: [{label}] map checksum {map} over {meshes} meshes, {system._applied} holes applied here" );
 	}
 
 	void ProcessQueue()
@@ -296,6 +306,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			}
 		}
 
+		ExpireDebris();
+		if ( Networking.IsHost ) SyncJoined();
 		if ( _pendingIds.Count == 0 ) return;
 
 		RealTimeSince started = 0;
@@ -321,120 +333,176 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	}
 
 	/// <summary>
-	/// Scripts are compiled the first time each method runs, which made the first blast hitch for over half a
-	/// second. Run everything once on something that isn't in the world, while the map's still loading in.
+	/// Scripts are compiled the first time each method runs, which made the first hole hitch for most of a
+	/// second. So while the map's loading in, punch a bullet hole and blow a crater into a box of our own far
+	/// below the map, then throw it away.
 	/// </summary>
 	void WarmUp()
 	{
 		foreach ( var terrain in Scene.GetAllComponents<Terrain>() )
 			terrain.GameObject.Tags.Add( DestructionInsideTest.GroundTag );
 
+		GameObject scratch = null;
+		MeshComponent mc = null;
+		_warming = true;
 		try
 		{
-			var shape = DestructionBlastShape.Create( 32f, new Random( 1 ) );
-			var target = DestructionBlastShape.Create( 64f, new Random( 2 ) ).Mesh;
-			CutMesh( target, shape, new Transform( new Vector3( 0, 0, 64 ) ) );
+			scratch = new GameObject( true, "destruction warm-up" );
+			scratch.Flags |= GameObjectFlags.NotSaved;
+			scratch.NetworkMode = NetworkMode.Never;
+			scratch.Tags.Add( "world" );
+			scratch.WorldPosition = new Vector3( 0, 0, -60000f );
 
-			var faraway = new Transform( new Vector3( 0, 0, -100000f ) );
-			var test = new DestructionInsideTest { Scene = Scene, RayLength = 96f };
-			test.IsInside( faraway.Position );
-			test.NearestMaterial( faraway.Position, 32f );
+			mc = scratch.AddComponent<MeshComponent>( false );
+			mc.Collision = MeshComponent.CollisionType.Mesh;
+			mc.Mesh = BoxMesh( 32f );
+			mc.Enabled = true;
 
-			var inside = new bool[shape.Points.Length];
-			for ( int i = 0; i < inside.Length; i++ ) inside[i] = shape.Points[i].z < 0f;
-			BuildCraterMesh( DestructionCrater.Plan( shape, faraway, inside, test ), faraway, null );
+			var top = scratch.WorldPosition + Vector3.Up * 32f;
+			PunchHole( top, ChipRadius, Vector3.Up, ChipDepth, 1 );
+			PunchHole( top + Vector3.Forward * 16f, PunctureRadius, Vector3.Up, -4f, 2 );
+			Apply( 0, top + Vector3.Left * 16f, 16f, 3 );
+			MaterialAt( mc, top, 8f );
 		}
 		catch ( Exception e )
 		{
 			Log.Warning( $"WorldDestruction: warm-up failed: {e.Message}" );
 		}
+		_warming = false;
+
+		if ( mc is not null )
+		{
+			_originals.Remove( mc );
+			_indexSlots.Remove( mc );
+		}
+		if ( scratch.IsValid() ) scratch.Destroy();
+	}
+
+	bool _warming;
+
+	/// <summary>
+	/// A closed box, for the warm-up.
+	/// </summary>
+	static PolygonMesh BoxMesh( float s )
+	{
+		var mesh = new PolygonMesh();
+		var h = mesh.AddVertices( new Vector3[]
+		{
+			new Vector3( -s, -s, -s ), new Vector3( s, -s, -s ), new Vector3( s, s, -s ), new Vector3( -s, s, -s ),
+			new Vector3( -s, -s, s ), new Vector3( s, -s, s ), new Vector3( s, s, s ), new Vector3( -s, s, s ),
+		} );
+		mesh.AddFace( h[0], h[3], h[2], h[1] );
+		mesh.AddFace( h[4], h[5], h[6], h[7] );
+		mesh.AddFace( h[0], h[1], h[5], h[4] );
+		mesh.AddFace( h[2], h[3], h[7], h[6] );
+		mesh.AddFace( h[1], h[2], h[6], h[5] );
+		mesh.AddFace( h[3], h[0], h[4], h[7] );
+		return mesh;
 	}
 
 	void Apply( int id, Vector3 position, float radius, int seed )
 	{
 		RealTimeSince timer = 0;
-		var isHost = Networking.IsHost;
 
 		var rng = new Random( seed );
 		var shape = DestructionBlastShape.Create( radius, rng );
 		var rotation = Rotation.From( rng.NextSingle() * 360f, rng.NextSingle() * 360f, rng.NextSingle() * 360f );
 		var cutterWorld = new Transform( position, rotation );
+		var reach = shape.OuterRadius + 1f;
 
-		// Meshes whose collision the blast overlaps. The shape is squashed by up to 15%, so ask a bit wider.
-		// Everyone cuts the map's meshes; only the host cuts craters.
-		var mapMeshes = new List<MeshComponent>();
-		var craterMeshes = new List<MeshComponent>();
-		foreach ( var go in Scene.FindInPhysics( new Sphere( position, radius * 1.2f ) ) )
-		{
-			var mc = go.GetComponent<MeshComponent>();
-			if ( !mc.IsValid() || !mc.Enabled || mc.Mesh is null || !mc.Tags.Has( "world" ) ) continue;
-
-			if ( !mc.Tags.Has( CraterTag ) ) { if ( !mapMeshes.Contains( mc ) ) mapMeshes.Add( mc ); }
-			else if ( isHost && !craterMeshes.Contains( mc ) ) craterMeshes.Add( mc );
-		}
-
-		if ( mapMeshes.Count + craterMeshes.Count == 0 )
+		// Anything here to cut? That's also the mesh the lining goes in if nothing better turns up.
+		var fallback = FirstMapMesh( position, reach );
+		if ( fallback is null )
 		{
 			Log.Info( $"WorldDestruction: blast {id} at {position} touched nothing" );
 			return;
 		}
-		var gatherMs = timer * 1000f;
 
-		// 1. Host: plan the crater. Which corners of the blast shape are inside the world, and where its
-		// edges meet the surface, is asked before cutting - the hole would let the traces through.
-		DestructionCrater crater = null;
-		Material material = null;
-		if ( isHost )
+		// 1. Plan the lining: which corners of the blast shape are inside the world, and where its edges meet
+		// the surface. Asked before cutting - the hole would let the traces through. Every machine asks the
+		// same world the same questions, so they all get the same answer.
+		var test = new DestructionInsideTest { Scene = Scene, RayLength = MathF.Max( radius * 3f, 96f ) };
+		var inside = new bool[shape.Points.Length];
+		var anyInside = false;
+		var away = Vector3.Zero;
+		for ( int i = 0; i < inside.Length; i++ )
 		{
-			var test = new DestructionInsideTest { Scene = Scene, RayLength = MathF.Max( radius * 3f, 96f ) };
-			var inside = new bool[shape.Points.Length];
-			var anyInside = false;
-			for ( int i = 0; i < inside.Length; i++ )
-			{
-				inside[i] = test.IsInside( cutterWorld.PointToWorld( shape.Points[i] ) );
-				anyInside |= inside[i];
-			}
+			var corner = cutterWorld.PointToWorld( shape.Points[i] );
+			inside[i] = test.IsInside( corner );
+			anyInside |= inside[i];
+			if ( !inside[i] ) away += corner - position;
+		}
+		var crater = anyInside ? DestructionCrater.Plan( shape, cutterWorld, inside, test ) : null;
 
-			if ( anyInside )
-			{
-				crater = DestructionCrater.Plan( shape, cutterWorld, inside, test );
-				material = crater.SurfaceMaterial() ?? test.NearestMaterial( position, radius * 1.5f );
-				if ( material is null && mapMeshes.Count > 0 ) material = DestructionInsideTest.MaterialNear( mapMeshes[0], position );
-			}
+		// The lining goes in the mesh most of its rim cut through, in that mesh's material
+		var target = fallback;
+		Material material = null;
+		var surfaceMesh = crater is null ? null : crater.SurfaceMesh();
+		if ( IsMapMesh( surfaceMesh ) )
+		{
+			target = surfaceMesh;
+			material = MaterialAt( target, crater.SurfacePoint(), 16f );
+		}
+		if ( material is null )
+		{
+			var near = test.NearestSurface( position, radius * 1.5f );
+			var mc = near.Hit ? near.GameObject?.GetComponent<MeshComponent>() : null;
+			if ( IsMapMesh( mc ) ) material = MaterialAt( mc, near.HitPosition, 16f );
 		}
 		var planMs = timer * 1000f;
 
-		// 2. Cut the hole.
-		var cutCount = 0;
-		var checksum = 0;
-		foreach ( var mc in mapMeshes )
-		{
-			if ( CutMapMesh( mc, shape, cutterWorld ) ) cutCount++;
-			checksum += CountFaces( mc.Mesh ) * 31 + CountVertices( mc.Mesh );
-		}
-		foreach ( var mc in craterMeshes )
-			CutCrater( mc, shape, cutterWorld );
+		// 2. Cut the hole out of everything it reaches
+		var touched = new List<MeshComponent>();
+		CutVolume( shape.WorldPlanes( cutterWorld ), position, reach, radius, touched );
 		var cutMs = timer * 1000f;
 
-		// 3. Host: line the hole wherever it went into something solid.
-		var craterFaces = crater is null ? 0 : crater.Faces.Count;
-		if ( craterFaces > 0 ) SpawnCrater( BuildCraterMesh( crater, cutterWorld, material ), cutterWorld );
+		// 3. Line it wherever it went into something solid
+		var liningFaces = 0;
+		if ( crater is not null && crater.Faces.Count > 0 )
+		{
+			liningFaces = AddCraterLining( target, crater, cutterWorld, material );
+			if ( !touched.Contains( target ) ) touched.Add( target );
+		}
+
+		foreach ( var mc in touched ) Refresh( mc );
+		var builtMs = timer * 1000f;
 
 		WakePhysics( position, radius * 2f );
+		if ( touched.Count > 0 )
+		{
+			away = away.Length > 0.01f ? away.Normal : Vector3.Up;
+			SpawnDebris( position + away * radius * 0.5f, away, material, (int)MathX.Remap( radius, 8f, 64f, 4f, 14f ), MathX.Remap( radius, 8f, 64f, 2f, 6f ), MathX.Remap( radius, 8f, 64f, 150f, 450f ) );
+			SpawnDust( position + away * radius * 0.3f, away, radius );
+		}
 
-		Log.Info( $"WorldDestruction: blast {id} at {position} r={radius:0}: cut {cutCount} map meshes (checksum {checksum}), {craterMeshes.Count} craters, new crater {craterFaces} faces" );
-		LastTimings = $"gather {gatherMs:0.0}ms, plan {planMs - gatherMs:0.0}ms, cut {cutMs - planMs:0.0}ms ({cutCount}/{mapMeshes.Count} map meshes, {craterMeshes.Count} craters), crater {timer * 1000f - cutMs:0.0}ms";
+		var checksum = 0;
+		foreach ( var mc in touched ) checksum += CountFaces( mc.Mesh ) * 31 + CountVertices( mc.Mesh );
+		Log.Info( $"WorldDestruction: blast {id} at {position} r={radius:0}: cut {touched.Count} meshes (checksum {checksum}), lining {liningFaces} faces" );
+		LastTimings = $"blast r={radius:0}: plan {planMs:0.0}ms, cut {cutMs - planMs:0.0}ms ({touched.Count} meshes), lining and rebuild {builtMs - cutMs:0.0}ms";
 	}
 
+	/// <summary>
+	/// The map mesh in reach whose object id sorts first - the same one on every machine - or null.
+	/// </summary>
+	MeshComponent FirstMapMesh( Vector3 position, float reach )
+	{
+		MeshComponent first = null;
+		foreach ( var go in Scene.FindInPhysics( new Sphere( position, reach ) ) )
+		{
+			var mc = go.GetComponent<MeshComponent>();
+			if ( !IsMapMesh( mc ) ) continue;
+			if ( first is null || string.CompareOrdinal( mc.GameObject.Id.ToString(), first.GameObject.Id.ToString() ) < 0 ) first = mc;
+		}
+		return first;
+	}
+
+	static bool IsMapMesh( MeshComponent mc ) => mc.IsValid() && mc.Enabled && mc.Mesh is not null && mc.Tags.Has( "world" );
 	//
 	// Bullet holes
 	//
-	// Each bullet makes its own small hole. The engine's boolean isn't used for these: it merges a wall's faces
-	// into one big polygon, and gets slower and less reliable with every hole in it. Instead only the faces the
-	// hole lands on are clipped, in 2D in their own plane (DestructionPolygon), into convex pieces kept to a
-	// 16-unit grid near the hole - so a hole only ever touches a few small pieces, however many holes are around
-	// it, and two holes only join where they really overlap. Then the hole is lined: a tube through a thin skin
-	// (with the skin's back face cut too), or a shallow pit in anything solid.
+	// Each bullet makes its own small hole: an octagon a few units across, as a shallow cone-shaped pit in
+	// anything solid or a straight tube through a thin skin. It's cut like everything else (see Cutting below),
+	// then lined - the pit's cone, or the tube's sides where there's surface next to them.
 	//
 	// It's plain arithmetic and traces of an identical world, so every machine makes the same hole, and it goes
 	// into the map mesh itself, so players who join later get it in the scene snapshot.
@@ -510,7 +578,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			_watchListAge = 0;
 			_watched.Clear();
 			foreach ( var mc in Scene.GetAllComponents<MeshComponent>() )
-				if ( mc.Tags.Has( "world" ) && !mc.Tags.Has( CraterTag ) && !mc.HideInGame ) _watched.Add( mc.GameObject );
+				if ( mc.Tags.Has( "world" ) && !mc.HideInGame ) _watched.Add( mc.GameObject );
 			_seenImpacts.RemoveWhere( go => !go.IsValid() );
 		}
 
@@ -572,7 +640,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		// Impact decals sit a little off the surface. Put the hole on the surface itself, or its rim and lining
 		// end up floating in front of the wall.
-		var hit = Scene.Trace.Ray( position + normal * 3f, position - normal * 6f ).WithTag( "world" ).WithoutTags( "clipping", CraterTag ).Run();
+		var hit = Scene.Trace.Ray( position + normal * 3f, position - normal * 6f ).WithTag( "world" ).WithoutTags( "clipping" ).Run();
 		var target = hit.Hit ? hit.GameObject?.GetComponent<MeshComponent>() : null;
 		if ( !target.IsValid() || target.Mesh is null ) return;
 		position = hit.HitPosition;
@@ -634,7 +702,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		if ( normal.z > 0.5f && test.IsUnderground( position - normal * 2f ) ) return Solid;
 
 		var reach = DestructionInsideTest.MaxSolidThickness;
-		var back = Scene.Trace.Ray( position - normal * reach, position - normal * 0.5f ).WithAnyTags( "world", DestructionInsideTest.GroundTag ).WithoutTags( "clipping", CraterTag ).Run();
+		var back = Scene.Trace.Ray( position - normal * reach, position - normal * 0.5f ).WithAnyTags( "world", DestructionInsideTest.GroundTag ).WithoutTags( "clipping" ).Run();
 		return back.Hit ? MathF.Max( reach - back.Distance, 1f ) : ShellThickness;
 	}
 
@@ -650,7 +718,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		// The surface's plane, and coordinates in it
 		var n = normal.Normal;
-		var u = Vector3.Cross( n, MathF.Abs( n.z ) < 0.9f ? Vector3.Up : Vector3.Forward ).Normal;
+		var u = FrameU( n );
 		var v = Vector3.Cross( n, u );
 		var origin = n * Vector3.Dot( n, position );
 
@@ -669,183 +737,358 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		// The mesh that gets the lining: whatever's at the centre, down to the bottom of the pit this may be
 		// digging deeper. If even that's gone, whichever map mesh nearby sorts first, so every machine picks
 		// the same one. Asked before cutting.
-		var hit = Scene.Trace.Ray( position + n * 2f, position - n * (depth + 2f) ).WithTag( "world" ).WithoutTags( "clipping", CraterTag ).Run();
+		var hit = Scene.Trace.Ray( position + n * 2f, position - n * (depth + 2f) ).WithTag( "world" ).WithoutTags( "clipping" ).Run();
 		var target = hit.Hit ? hit.GameObject?.GetComponent<MeshComponent>() : null;
-		if ( !target.IsValid() || target.Mesh is null || target.Tags.Has( CraterTag ) )
-		{
-			target = null;
-			foreach ( var go in Scene.FindInPhysics( new Sphere( position - n * depth * 0.5f, radius + depth * 0.5f + 2f ) ) )
-			{
-				var mc = go.GetComponent<MeshComponent>();
-				if ( !mc.IsValid() || mc.Mesh is null || !mc.Tags.Has( "world" ) || mc.Tags.Has( CraterTag ) ) continue;
-				if ( target is null || string.CompareOrdinal( mc.GameObject.Id.ToString(), target.GameObject.Id.ToString() ) < 0 ) target = mc;
-			}
-			if ( target is null ) return;
-		}
-		var material = DestructionInsideTest.MaterialNear( target, position );
+		if ( !IsMapMesh( target ) ) target = FirstMapMesh( position - n * depth * 0.5f, radius + depth * 0.5f + 2f );
+		if ( target is null ) return;
+		var material = MaterialAt( target, position, radius + 2f );
 
 		// Which edges of the rim have surface just outside them. The rest open onto an older hole or past the
-		// surface's edge, and get no lining.
+		// surface's edge, and a tube gets no side there.
 		var lined = new bool[HoleSides];
 		for ( int i = 0; i < HoleSides; i++ )
 		{
 			var mid = (hole[i] + hole[(i + 1) % HoleSides]) * 0.5f;
 			var probe = To3D( mid + (mid - centre).Normal * 0.4f, origin, u, v );
-			lined[i] = Scene.Trace.Ray( probe + n * 0.5f, probe - n * 0.5f ).WithTag( "world" ).WithoutTags( "clipping", CraterTag ).Run().Hit;
+			lined[i] = Scene.Trace.Ray( probe + n * 0.5f, probe - n * 0.5f ).WithTag( "world" ).WithoutTags( "clipping" ).Run().Hit;
 		}
 
-		// Every face parallel to the surface within the hole's depth gets the hole: the surface, its back when
-		// the hole goes through, and anything layered in between (a brick skin on a concrete wall)
+		var planMs = timer * 1000f;
 		var touched = new List<MeshComponent>();
-		ClipSurface( position, n, u, v, origin, hole, depth, touched );
+		var reach = new Vector2( radius * 1.2f, depth * 0.5f + 0.1f ).Length + 0.5f;
+		CutVolume( HoleVolume( hole, centre, origin, u, v, n, through, depth ), position - n * depth * 0.5f, reach, radius, touched );
+		var cutMs = timer * 1000f;
 
 		AddHoleLining( target, hole, lined, centre, origin, u, v, n, through, depth, material );
 		if ( !touched.Contains( target ) ) touched.Add( target );
+		var liningMs = timer * 1000f;
 
 		foreach ( var mc in touched ) Refresh( mc );
-		LastTimings = $"bullet hole r={radius:0.0} {(through ? "through" : "pit")} {depth:0.0}: {touched.Count} meshes, {timer * 1000f:0.0} ms";
+		var builtMs = timer * 1000f;
+		WakePhysics( position, radius * 4f + depth );
+
+		// Chips knock out a few crumbs; punctures through metal and the like don't
+		if ( radius >= ChipRadius ) SpawnDebris( position + n * 1.5f, n, material, Game.Random.Int( 1, 3 ), 1.2f, 120f );
+
+		LastTimings = $"bullet hole r={radius:0.0} {(through ? "through" : "pit")} {depth:0.0}: {touched.Count} meshes, {timer * 1000f:0.0} ms (plan {planMs:0.0}, cut {cutMs - planMs:0.0}, lining {liningMs - cutMs:0.0}, rebuild {builtMs - liningMs:0.0}) faces near {_statCandidates}, tested {_statTested}, cut {_statCut} into {_statPieces}";
+		_statCandidates = _statTested = _statCut = _statPieces = 0;
+	}
+
+	/// <summary>
+	/// A bullet hole as a volume to cut: a prism through the skin, or the cone of a pit - exactly the shape
+	/// its lining has, so the lining lies on its surface.
+	/// </summary>
+	static Vector4[] HoleVolume( Vector2[] hole, Vector2 centre, Vector3 origin, Vector3 u, Vector3 v, Vector3 n, bool through, float depth )
+	{
+		var planes = new List<Vector4>();
+		var axis = To3D( centre, origin, u, v );
+		var surface = Vector3.Dot( n, axis );
+
+		// Inside either shape, to tell which way each side faces
+		var middle = axis - n * depth * 0.6f;
+
+		// A little in front of the surface, so the surface itself is cut
+		planes.Add( new Vector4( n, surface + 0.05f ) );
+		if ( through ) planes.Add( new Vector4( -n, -(surface - depth - 0.05f) ) );
+
+		for ( int i = 0; i < hole.Length; i++ )
+		{
+			var a = To3D( hole[i], origin, u, v );
+			var b = To3D( hole[(i + 1) % hole.Length], origin, u, v );
+			if ( through )
+			{
+				planes.Add( PlaneThrough( a, b, a - n, middle ) );
+				continue;
+			}
+
+			// The pit's rim, a ring part way down and in, and the bottom - as AddHoleLining builds it
+			var ai = axis + (a - axis) * 0.55f - n * depth * 0.75f;
+			var bi = axis + (b - axis) * 0.55f - n * depth * 0.75f;
+			planes.Add( PlaneThrough( a, b, ai, middle ) );
+			planes.Add( PlaneThrough( ai, bi, axis - n * depth, middle ) );
+		}
+		return planes.ToArray();
+	}
+
+	/// <summary>
+	/// The plane through three points, as a normal and distance, facing away from a point inside.
+	/// </summary>
+	static Vector4 PlaneThrough( Vector3 a, Vector3 b, Vector3 c, Vector3 inside )
+	{
+		var normal = Vector3.Cross( b - a, c - a ).Normal;
+		if ( Vector3.Dot( normal, inside - a ) > 0f ) normal = -normal;
+		return new Vector4( normal, Vector3.Dot( normal, a ) );
 	}
 
 	static Vector2 To2D( Vector3 p, Vector3 origin, Vector3 u, Vector3 v ) => new Vector2( Vector3.Dot( p - origin, u ), Vector3.Dot( p - origin, v ) );
 	static Vector3 To3D( Vector2 p, Vector3 origin, Vector3 u, Vector3 v ) => origin + u * p.x + v * p.y;
 
 	/// <summary>
-	/// Cut the hole out of every map face parallel to the surface, facing either way, from the surface down to
-	/// <paramref name="depth"/> behind it. Faces at an angle that lie wholly inside the hole are the lining of an
-	/// older hole this one swallows, and go.
+	/// The first axis of a plane's coordinates. The second is cross(normal, this), which makes polygons that
+	/// face along the normal counter-clockwise.
 	/// </summary>
-	void ClipSurface( Vector3 planePoint, Vector3 n, Vector3 u, Vector3 v, Vector3 origin, Vector2[] hole, float depth, List<MeshComponent> touched )
-	{
-		var holeMin = DestructionPolygon.Min( hole );
-		var holeMax = DestructionPolygon.Max( hole );
-		var blockMin = new Vector2( MathF.Floor( holeMin.x / CellSize ) * CellSize, MathF.Floor( holeMin.y / CellSize ) * CellSize );
-		var blockMax = new Vector2( MathF.Ceiling( holeMax.x / CellSize ) * CellSize, MathF.Ceiling( holeMax.y / CellSize ) * CellSize );
-		var reach = (holeMax - holeMin).Length * 0.5f + depth * 0.5f + 2f;
-		var liningDepth = depth + 0.5f;
+	static Vector3 FrameU( Vector3 n ) => Vector3.Cross( n, MathF.Abs( n.z ) < 0.9f ? Vector3.Up : Vector3.Forward ).Normal;
 
+	//
+	// Cutting
+	//
+	// Every hole - a bullet's, a blast's, a car's - is a convex volume, given as the planes around it: each a
+	// normal facing out and a distance, inside being normal · x <= distance. Each map face it reaches has the
+	// volume's cross-section in that face's own plane cut out of it, in 2D (DestructionPolygon), and goes back
+	// as convex pieces. That's the same for the surface that was hit, a wall layered behind it, and the lining
+	// of an older hole at whatever angle - so holes join where they overlap, and nothing is left poking into a
+	// newer hole. The engine's own boolean isn't used: it merges a wall's faces into one big polygon, and gets
+	// slower and less reliable with every hole in it.
+	//
+	// Pieces near a hole are kept to a grid, so a hole only ever touches a few small pieces however many holes
+	// are around it.
+	//
+
+	/// <summary>
+	/// Cut a convex volume out of every map mesh it reaches. <paramref name="reach"/> is a sphere around
+	/// <paramref name="centre"/> it fits in, <paramref name="size"/> roughly how big it is. Meshes that changed
+	/// are added to <paramref name="touched"/>, still to be rebuilt.
+	/// </summary>
+	int _statCandidates, _statTested, _statCut, _statPieces;
+
+	void CutVolume( Vector4[] planes, Vector3 centre, float reach, float size, List<MeshComponent> touched )
+	{
 		var meshes = new List<MeshComponent>();
-		foreach ( var go in Scene.FindInPhysics( new Sphere( planePoint - n * depth * 0.5f, reach ) ) )
+		foreach ( var go in Scene.FindInPhysics( new Sphere( centre, reach + 0.5f ) ) )
 		{
 			var mc = go.GetComponent<MeshComponent>();
-			if ( !mc.IsValid() || !mc.Enabled || mc.Mesh is null || !mc.Tags.Has( "world" ) || mc.Tags.Has( CraterTag ) ) continue;
-			if ( !meshes.Contains( mc ) ) meshes.Add( mc );
+			if ( IsMapMesh( mc ) && !meshes.Contains( mc ) ) meshes.Add( mc );
 		}
 
+		// Bigger holes keep bigger pieces
+		var cell = size <= 12f ? CellSize : size <= 40f ? CellSize * 2f : CellSize * 4f;
+
+		var faces = new List<int>();
 		foreach ( var mc in meshes )
 		{
-			var mesh = mc.Mesh;
-			var tx = mc.WorldTransform;
+			faces.Clear();
+			FacesNear( mc, centre, reach, faces );
+			_statCandidates += faces.Count;
+			if ( faces.Count > 0 && CutMeshVolume( mc, planes, faces, cell ) && !touched.Contains( mc ) ) touched.Add( mc );
+		}
+	}
 
-			var pieces = new List<Vector2[]>();
-			var pieceMaterials = new List<Material>();
-			var pieceMaps = new List<Vector3[]>();
-			var pieceOffsets = new List<float>();
-			var pieceFlipped = new List<bool>();
-			var removing = 0;
+	/// <summary>
+	/// Cut the volume out of these faces of a mesh. False if none of them reached into it.
+	/// </summary>
+	bool CutMeshVolume( MeshComponent mc, Vector4[] planes, List<int> faces, float cell )
+	{
+		var mesh = mc.Mesh;
+		var tx = mc.WorldTransform;
 
-			foreach ( var face in mesh.FaceHandles )
+		// What goes back in: each piece with its plane (origin, u and v, in threes), material and texture mapping
+		var pieces = new List<Vector2[]>();
+		var frames = new List<Vector3>();
+		var materials = new List<Material>();
+		var maps = new List<Vector3[]>();
+		var removed = new List<int>();
+
+		var corners = new List<Vector3>();
+		var tris = new List<Vector3>();
+		var subjects = new List<Vector2[]>();
+		var subjectFrames = new List<Vector3>();
+		var subjectMaps = new List<Vector3[]>();
+		var sections = new List<Vector2[]>();
+
+		foreach ( var index in faces )
+		{
+			// The engine drops faces it finds degenerate when it tidies a mesh, without saying which, so the
+			// index can still list one. A removed face has no edges (and reading its corners would throw).
+			var face = mesh.FaceHandleFromIndex( index );
+			if ( mesh.GetFaceEdges( face ).Length < 3 )
 			{
-				// Anywhere near the hole's depth? A face's centre says no for most in one call.
-				var off = Vector3.Dot( tx.PointToWorld( mesh.GetFaceCenter( face ) ) - planePoint, n );
-				if ( off > 0.05f || off < -liningDepth - 0.05f ) continue;
+				ForgetFace( mc, index );
+				continue;
+			}
+			var verts = mesh.GetFaceVertices( face );
 
-				// Its corners: how far behind the surface each is, and where in the plane
-				var verts = mesh.GetFaceVertices( face );
-				var poly = new Vector2[verts.Length];
-				var nearest = float.MinValue;
-				var furthest = float.MaxValue;
-				for ( int i = 0; i < verts.Length; i++ )
-				{
-					var w = tx.PointToWorld( mesh.GetVertexPosition( verts[i] ) );
-					var d = Vector3.Dot( w - planePoint, n );
-					nearest = MathF.Max( nearest, d );
-					furthest = MathF.Min( furthest, d );
-					poly[i] = To2D( w, origin, u, v );
-				}
-				if ( poly.Length < 3 ) continue;
+			corners.Clear();
+			foreach ( var vert in verts ) corners.Add( tx.PointToWorld( mesh.GetVertexPosition( vert ) ) );
+			var where = Classify( planes, corners );
+			if ( where < 0 ) continue;
+			_statTested++;
 
-				var parallel = nearest - furthest < 0.05f;
-				if ( !parallel )
-				{
-					// At an angle: the lining of an older hole, if it lies wholly inside this one
-					if ( nearest > 0.05f || furthest < -liningDepth - 0.05f ) continue;
-					var swallowed = true;
-					foreach ( var q in poly )
-					{
-						if ( !DestructionPolygon.Contains( hole, q, -0.05f ) ) { swallowed = false; break; }
-					}
-					if ( !swallowed ) continue;
-
-					if ( removing == 0 ) RememberOriginal( mc );
-					mesh.SetFaceHidden( face, true );
-					removing++;
-					continue;
-				}
-
-				// Parallel, and within the hole's depth?
-				if ( nearest > 0.05f || furthest < -depth - 0.05f ) continue;
-
-				var faceMin = DestructionPolygon.Min( poly );
-				var faceMax = DestructionPolygon.Max( poly );
-				if ( faceMax.x < holeMin.x || faceMax.y < holeMin.y || faceMin.x > holeMax.x || faceMin.y > holeMax.y ) continue;
-
-				// Texture mapping first, from the corners in the face's own order
-				var map = FitTextureMap( poly, mesh.GetFaceTextureCoords( face ) );
-				var material = mesh.GetFaceMaterial( face );
-
-				// Faces looking the other way (the back of a wall) are clockwise here: clip them turned round
-				var flipped = DestructionPolygon.Area2( poly ) < 0f;
-				if ( flipped ) Array.Reverse( poly );
-
-				// Convex pieces to clip: the face itself, or its triangles when it isn't convex
-				var subjects = new List<Vector2[]>();
-				if ( DestructionPolygon.IsConvex( poly ) ) subjects.Add( poly );
-				else
-				{
-					var tris = new List<Vector3>();
-					mesh.AppendFaceVertices( face, tx, tris );
-					for ( int i = 0; i + 2 < tris.Count; i += 3 )
-					{
-						var t = new Vector2[] { To2D( tris[i], origin, u, v ), To2D( tris[i + 1], origin, u, v ), To2D( tris[i + 2], origin, u, v ) };
-						if ( DestructionPolygon.Area2( t ) < 0f ) Array.Reverse( t );
-						subjects.Add( t );
-					}
-				}
-
-				var overlaps = false;
-				foreach ( var sub in subjects ) overlaps |= DestructionPolygon.Overlaps( sub, hole );
-				if ( !overlaps ) continue;
-
-				var offset = (nearest + furthest) * 0.5f;
-				foreach ( var sub in subjects )
-				{
-					var cut = new List<Vector2[]>();
-					CutSubject( sub, hole, blockMin, blockMax, cut );
-					foreach ( var piece in cut )
-					{
-						pieces.Add( piece );
-						pieceMaterials.Add( material );
-						pieceMaps.Add( map );
-						pieceOffsets.Add( offset );
-						pieceFlipped.Add( flipped );
-					}
-				}
-
-				if ( removing == 0 ) RememberOriginal( mc );
-				mesh.SetFaceHidden( face, true );
-				removing++;
+			// Wholly inside: an older lining this hole swallows, say. Just goes.
+			if ( where > 0 )
+			{
+				removed.Add( index );
+				continue;
 			}
 
-			if ( removing == 0 ) continue;
+			// The face's own plane, from its corners in order, so it faces the way the face does
+			var normal = NewellNormal( corners );
+			if ( normal.Length < 0.0001f ) continue;
+			normal = normal.Normal;
+			var flat = true;
+			foreach ( var c in corners )
+			{
+				if ( MathF.Abs( Vector3.Dot( c - corners[0], normal ) ) > 0.05f ) { flat = false; break; }
+			}
+			var uvs = mesh.GetFaceTextureCoords( face );
 
-			mesh.RemoveFaces( mesh.FaceHandles.Where( f => mesh.IsFaceHidden( f ) ).ToArray() );
-			mesh.RemoveBadGeometry();
+			// What's clipped: the face itself if it's flat and convex. Otherwise its triangles - in the face's
+			// plane when it's flat, each in its own when it isn't.
+			subjects.Clear();
+			subjectFrames.Clear();
+			subjectMaps.Clear();
+			if ( flat && IsConvexFace( corners, normal ) )
+			{
+				AddSubject( corners.ToArray(), normal, corners, uvs, subjects, subjectFrames, subjectMaps );
+			}
+			else
+			{
+				tris.Clear();
+				mesh.AppendFaceVertices( face, tx, tris );
+				for ( int i = 0; i + 2 < tris.Count; i += 3 )
+				{
+					var tri = new Vector3[] { tris[i], tris[i + 1], tris[i + 2] };
+					var tn = Vector3.Cross( tri[1] - tri[0], tri[2] - tri[0] );
+					if ( tn.Length < 0.0001f ) continue;
+					if ( Vector3.Dot( tn, normal ) < 0f ) tn = -tn;
+					AddSubject( tri, flat ? normal : tn.Normal, corners, uvs, subjects, subjectFrames, subjectMaps );
+				}
+			}
 
-			for ( int i = 0; i < pieces.Count; i++ )
-				AddPiece( mesh, tx, pieces[i], origin + n * pieceOffsets[i], u, v, pieceMaterials[i], pieceMaps[i], pieceFlipped[i] );
+			// Where the volume crosses each
+			sections.Clear();
+			var hit = false;
+			for ( int s = 0; s < subjects.Count; s++ )
+			{
+				var poly = subjects[s];
+				var section = CrossSection( planes, subjectFrames[s * 3], subjectFrames[s * 3 + 1], subjectFrames[s * 3 + 2], DestructionPolygon.Min( poly ) - 1f, DestructionPolygon.Max( poly ) + 1f );
+				if ( section.Length < 3 || DestructionPolygon.Area2( section ) < DestructionPolygon.MinArea || !DestructionPolygon.Overlaps( poly, section ) ) section = null;
+				sections.Add( section );
+				hit |= section is not null;
+			}
+			if ( !hit ) continue;
 
-			if ( !touched.Contains( mc ) ) touched.Add( mc );
+			var material = mesh.GetFaceMaterial( face );
+			for ( int s = 0; s < subjects.Count; s++ )
+			{
+				var cut = new List<Vector2[]>();
+				if ( sections[s] is null ) cut.Add( subjects[s] );
+				else CutSubject( subjects[s], sections[s], cell, cut );
+
+				foreach ( var piece in cut )
+				{
+					pieces.Add( piece );
+					frames.Add( subjectFrames[s * 3] );
+					frames.Add( subjectFrames[s * 3 + 1] );
+					frames.Add( subjectFrames[s * 3 + 2] );
+					materials.Add( material );
+					maps.Add( subjectMaps[s] );
+				}
+			}
+			removed.Add( index );
 		}
+		_statCut += removed.Count;
+		_statPieces += pieces.Count;
+
+		if ( removed.Count == 0 ) return false;
+
+		RememberOriginal( mc );
+		foreach ( var index in removed ) ForgetFace( mc, index );
+		// Straight from their numbers: going through every face of the mesh to find them, in script, was most
+		// of the cost of a hole in a wall that already has a lot of them
+		// (That takes their corners with them too.)
+		mesh.RemoveFaces( removed.Select( i => mesh.FaceHandleFromIndex( i ) ).ToArray() );
+
+		var added = new List<int>();
+		AddPieces( mesh, tx, pieces, frames, materials, maps, added );
+		AddToIndex( mc, added );
+		return true;
+	}
+
+	/// <summary>
+	/// Where a polygon is: -1 wholly outside one of the volume's planes, 1 wholly inside all of them, 0 across
+	/// the surface. Most faces near a hole are outside or inside, which settles them cheaply - clipping a face
+	/// is slow in script.
+	/// </summary>
+	static int Classify( Vector4[] planes, List<Vector3> corners )
+	{
+		var inside = true;
+		foreach ( var p in planes )
+		{
+			var normal = new Vector3( p.x, p.y, p.z );
+			var outside = true;
+			foreach ( var c in corners )
+			{
+				var d = Vector3.Dot( normal, c ) - p.w;
+				if ( d <= 0.01f ) outside = false;
+				if ( d > -0.01f ) inside = false;
+			}
+			if ( outside ) return -1;
+		}
+		return inside ? 1 : 0;
+	}
+
+	/// <summary>
+	/// A polygon's normal from its corners in order (Newell's method): faces are seen from the side it points to.
+	/// </summary>
+	static Vector3 NewellNormal( List<Vector3> p )
+	{
+		var n = Vector3.Zero;
+		for ( int i = 0; i < p.Count; i++ )
+		{
+			var a = p[i];
+			var b = p[(i + 1) % p.Count];
+			n += new Vector3( (a.y - b.y) * (a.z + b.z), (a.z - b.z) * (a.x + b.x), (a.x - b.x) * (a.y + b.y) );
+		}
+		return n;
+	}
+
+	static bool IsConvexFace( List<Vector3> corners, Vector3 normal )
+	{
+		var u = FrameU( normal );
+		var v = Vector3.Cross( normal, u );
+		var poly = new Vector2[corners.Count];
+		for ( int i = 0; i < poly.Length; i++ ) poly[i] = To2D( corners[i], Vector3.Zero, u, v );
+		return DestructionPolygon.Area2( poly ) > 0f && DestructionPolygon.IsConvex( poly );
+	}
+
+	/// <summary>
+	/// Get part of a face ready to clip: flattened into the plane with this normal, counter-clockwise, with
+	/// the plane's origin and axes and the face's texture mapping in that plane.
+	/// </summary>
+	static void AddSubject( Vector3[] points, Vector3 normal, List<Vector3> faceCorners, Vector2[] uvs, List<Vector2[]> subjects, List<Vector3> frames, List<Vector3[]> maps )
+	{
+		var u = FrameU( normal );
+		var v = Vector3.Cross( normal, u );
+		var origin = normal * Vector3.Dot( normal, points[0] );
+
+		var poly = new Vector2[points.Length];
+		for ( int i = 0; i < poly.Length; i++ ) poly[i] = To2D( points[i], origin, u, v );
+		if ( DestructionPolygon.Area2( poly ) < DestructionPolygon.MinArea ) return;
+
+		var flattened = new Vector2[faceCorners.Count];
+		for ( int i = 0; i < flattened.Length; i++ ) flattened[i] = To2D( faceCorners[i], origin, u, v );
+
+		subjects.Add( poly );
+		frames.Add( origin );
+		frames.Add( u );
+		frames.Add( v );
+		maps.Add( FitTextureMap( flattened, uvs ) );
+	}
+
+	/// <summary>
+	/// Where a convex volume meets a plane: a convex polygon in the plane's coordinates, or nothing. Only
+	/// worked out within the box given, which is all that's needed.
+	/// </summary>
+	static Vector2[] CrossSection( Vector4[] planes, Vector3 origin, Vector3 u, Vector3 v, Vector2 min, Vector2 max )
+	{
+		var poly = DestructionPolygon.Box( min, max );
+		foreach ( var p in planes )
+		{
+			var normal = new Vector3( p.x, p.y, p.z );
+			poly = DestructionPolygon.ClipLinear( poly, Vector3.Dot( normal, u ), Vector3.Dot( normal, v ), p.w - Vector3.Dot( normal, origin ) );
+			if ( poly.Length < 3 ) break;
+		}
+		return poly;
 	}
 
 	/// <summary>
@@ -853,7 +1096,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// inside the block of cells around the hole is split cell by cell, the rest is kept whole. That keeps the
 	/// pieces near holes small, so later holes nearby only ever touch a few of them.
 	/// </summary>
-	static void CutSubject( Vector2[] subject, Vector2[] hole, Vector2 blockMin, Vector2 blockMax, List<Vector2[]> output )
+	static void CutSubject( Vector2[] subject, Vector2[] hole, float cell, List<Vector2[]> output )
 	{
 		if ( !DestructionPolygon.Overlaps( subject, hole ) )
 		{
@@ -863,13 +1106,21 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		var min = DestructionPolygon.Min( subject );
 		var max = DestructionPolygon.Max( subject );
-		var small = MathF.Floor( min.x / CellSize ) == MathF.Floor( (max.x - 0.01f) / CellSize )
-			&& MathF.Floor( min.y / CellSize ) == MathF.Floor( (max.y - 0.01f) / CellSize );
+		var small = MathF.Floor( min.x / cell ) == MathF.Floor( (max.x - 0.01f) / cell )
+			&& MathF.Floor( min.y / cell ) == MathF.Floor( (max.y - 0.01f) / cell );
 		if ( small )
 		{
 			output.AddRange( DestructionPolygon.Subtract( subject, hole ) );
 			return;
 		}
+
+		// The block of cells covering where the hole and the piece overlap
+		var holeMin = DestructionPolygon.Min( hole );
+		var holeMax = DestructionPolygon.Max( hole );
+		var lo = new Vector2( MathF.Max( min.x, holeMin.x ), MathF.Max( min.y, holeMin.y ) );
+		var hi = new Vector2( MathF.Min( max.x, holeMax.x ), MathF.Min( max.y, holeMax.y ) );
+		var blockMin = new Vector2( MathF.Floor( lo.x / cell ) * cell, MathF.Floor( lo.y / cell ) * cell );
+		var blockMax = new Vector2( MathF.Ceiling( hi.x / cell ) * cell, MathF.Ceiling( hi.y / cell ) * cell );
 
 		// Outside the block: kept as it is
 		output.AddRange( DestructionPolygon.Subtract( subject, DestructionPolygon.Box( blockMin, blockMax ) ) );
@@ -877,15 +1128,15 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		// Inside it: cell by cell
 		var inside = DestructionPolygon.ClipToBox( subject, blockMin, blockMax );
 		if ( inside.Length < 3 ) return;
-		for ( var x = blockMin.x; x < blockMax.x - 0.01f; x += CellSize )
+		for ( var x = blockMin.x; x < blockMax.x - 0.01f; x += cell )
 		{
-			for ( var y = blockMin.y; y < blockMax.y - 0.01f; y += CellSize )
+			for ( var y = blockMin.y; y < blockMax.y - 0.01f; y += cell )
 			{
-				var cell = DestructionPolygon.ClipToBox( inside, new Vector2( x, y ), new Vector2( x + CellSize, y + CellSize ) );
-				if ( cell.Length < 3 || DestructionPolygon.Area2( cell ) < DestructionPolygon.MinArea ) continue;
+				var piece = DestructionPolygon.ClipToBox( inside, new Vector2( x, y ), new Vector2( x + cell, y + cell ) );
+				if ( piece.Length < 3 || DestructionPolygon.Area2( piece ) < DestructionPolygon.MinArea ) continue;
 
-				if ( DestructionPolygon.Overlaps( cell, hole ) ) output.AddRange( DestructionPolygon.Subtract( cell, hole ) );
-				else output.Add( cell );
+				if ( DestructionPolygon.Overlaps( piece, hole ) ) output.AddRange( DestructionPolygon.Subtract( piece, hole ) );
+				else output.Add( piece );
 			}
 		}
 	}
@@ -929,49 +1180,70 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	}
 
 	/// <summary>
-	/// Add one piece of a face back into the mesh, textured like the face it came from. The origin is the
-	/// face's own plane, which can lie behind the surface the hole was made in.
+	/// Add convex pieces of faces back into the mesh, each textured like the face it came from. Its plane's
+	/// axes make it face the way that face did. Adding corners costs more the bigger the mesh, so they all go
+	/// in at once.
 	/// </summary>
-	static void AddPiece( PolygonMesh mesh, Transform tx, Vector2[] piece, Vector3 origin, Vector3 u, Vector3 v, Material material, Vector3[] map, bool flipped )
+	static void AddPieces( PolygonMesh mesh, Transform tx, List<Vector2[]> pieces, List<Vector3> frames, List<Material> materials, List<Vector3[]> maps, List<int> added )
 	{
-		// Pieces of a face looking the other way go back in turned round again
-		if ( flipped )
+		// A corner on a side would only make a triangle with no area, or be left unused
+		for ( int i = 0; i < pieces.Count; i++ ) pieces[i] = DestructionPolygon.WithoutStraightCorners( pieces[i] );
+
+		var local = new List<Vector3>();
+		for ( int i = 0; i < pieces.Count; i++ )
 		{
-			var turned = new Vector2[piece.Length];
-			for ( int i = 0; i < piece.Length; i++ ) turned[i] = piece[piece.Length - 1 - i];
-			piece = turned;
+			if ( pieces[i].Length < 3 ) continue;
+			foreach ( var p in pieces[i] ) local.Add( tx.PointToLocal( To3D( p, frames[i * 3], frames[i * 3 + 1], frames[i * 3 + 2] ) ) );
 		}
+		var h = mesh.AddVertices( local.ToArray() );
 
-		var local = new Vector3[piece.Length];
-		for ( int i = 0; i < piece.Length; i++ ) local[i] = tx.PointToLocal( To3D( piece[i], origin, u, v ) );
-		var h = mesh.AddVertices( local );
-
-		// Quads stay quads, anything else is a fan of triangles (pieces are convex)
-		var quad = piece.Length == 4;
-		var count = quad ? 1 : piece.Length - 2;
-		for ( int k = 0; k < count; k++ )
+		var first = 0;
+		for ( int i = 0; i < pieces.Count; i++ )
 		{
-			var b = quad ? 1 : k + 1;
-			var c = quad ? 2 : k + 2;
-			var face = quad ? mesh.AddFace( h[0], h[1], h[2], h[3] ) : mesh.AddFace( h[0], h[b], h[c] );
-			if ( material is not null ) mesh.SetFaceMaterial( face, material );
+			var piece = pieces[i];
+			var map = maps[i];
+			if ( piece.Length < 3 ) continue;
 
-			if ( map is null )
+			// Quads stay quads, anything else is a fan of triangles
+			var quad = piece.Length == 4;
+			var count = quad ? 1 : piece.Length - 2;
+			for ( int k = 0; k < count; k++ )
 			{
-				mesh.TextureAlignToGrid( tx, face );
-				continue;
-			}
+				var b = quad ? 1 : k + 1;
+				var c = quad ? 2 : k + 2;
 
-			var coords = new List<Vector2>();
-			coords.Add( MapTexture( map, piece[0] ) );
-			coords.Add( MapTexture( map, piece[b] ) );
-			coords.Add( MapTexture( map, piece[c] ) );
-			if ( quad ) coords.Add( MapTexture( map, piece[3] ) );
-			mesh.SetFaceTextureCoords( face, coords );
+				var face = quad ? mesh.AddFace( h[first], h[first + 1], h[first + 2], h[first + 3] ) : mesh.AddFace( h[first], h[first + b], h[first + c] );
+				added.Add( int.Parse( face.ToString() ) );
+				if ( materials[i] is not null ) mesh.SetFaceMaterial( face, materials[i] );
+
+				if ( map is null )
+				{
+					mesh.TextureAlignToGrid( tx, face );
+					continue;
+				}
+
+				var coords = new List<Vector2>();
+				coords.Add( MapTexture( map, piece[0] ) );
+				coords.Add( MapTexture( map, piece[b] ) );
+				coords.Add( MapTexture( map, piece[c] ) );
+				if ( quad ) coords.Add( MapTexture( map, piece[3] ) );
+				mesh.SetFaceTextureCoords( face, coords );
+			}
+			first += piece.Length;
 		}
 	}
 
 	static Vector2 MapTexture( Vector3[] map, Vector2 p ) => new Vector2( map[0].x * p.x + map[0].y * p.y + map[0].z, map[1].x * p.x + map[1].y * p.y + map[1].z );
+
+	//
+	// Linings
+	//
+
+	/// <summary>
+	/// Bullet hole linings are a little darker than the surface, which reads as depth; blast craters are
+	/// scorched a bit less.
+	/// </summary>
+	static readonly Color32[] Shades = { new Color( 0.35f, 0.33f, 0.31f ).ToColor32(), new Color( 0.5f, 0.47f, 0.44f ).ToColor32() };
 
 	/// <summary>
 	/// The inside of a bullet hole, added to the mesh that was hit: a tube through a skin, or a shallow pit.
@@ -979,11 +1251,13 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// older hole. A pit always gets all of its lining: where it overlaps another pit their linings cross,
 	/// which reads as a ridge, rather than leaving a gap.
 	/// </summary>
-	static void AddHoleLining( MeshComponent mc, Vector2[] hole, bool[] lined, Vector2 centre, Vector3 origin, Vector3 u, Vector3 v, Vector3 n, bool through, float depth, Material material )
+	void AddHoleLining( MeshComponent mc, Vector2[] hole, bool[] lined, Vector2 centre, Vector3 origin, Vector3 u, Vector3 v, Vector3 n, bool through, float depth, Material material )
 	{
+		RememberOriginal( mc );
 		var mesh = mc.Mesh;
 		var tx = mc.WorldTransform;
 		var axis = To3D( centre, origin, u, v );
+		var polys = new List<Vector3[]>();
 
 		for ( int i = 0; i < hole.Length; i++ )
 		{
@@ -994,8 +1268,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 			if ( through )
 			{
-				var inward = axis - (a + b) * 0.5f;
-				AddLiningFace( mesh, tx, new Vector3[] { a, b, b - n * depth, a - n * depth }, inward, material );
+				polys.Add( Facing( new Vector3[] { a, b, b - n * depth, a - n * depth }, axis - (a + b) * 0.5f ) );
 				continue;
 			}
 
@@ -1003,27 +1276,82 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			var ai = axis + (a - axis) * 0.55f - n * depth * 0.75f;
 			var bi = axis + (b - axis) * 0.55f - n * depth * 0.75f;
 			var bottom = axis - n * depth;
-			AddLiningFace( mesh, tx, new Vector3[] { a, b, bi, ai }, n, material );
-			AddLiningFace( mesh, tx, new Vector3[] { ai, bi, bottom }, n, material );
+			polys.Add( Facing( new Vector3[] { a, b, bi, ai }, n ) );
+			polys.Add( Facing( new Vector3[] { ai, bi, bottom }, n ) );
+		}
+
+		var added = new List<int>();
+		AddLiningFaces( mesh, tx, polys, material, added );
+		AddToIndex( mc, added );
+	}
+
+	/// <summary>
+	/// The corners, in the order that makes the face look roughly towards <paramref name="facing"/>.
+	/// </summary>
+	static Vector3[] Facing( Vector3[] corners, Vector3 facing )
+	{
+		var normal = Vector3.Cross( corners[1] - corners[0], corners[2] - corners[0] );
+		if ( Vector3.Dot( normal, facing ) < 0f ) Array.Reverse( corners );
+		return corners;
+	}
+
+	/// <summary>
+	/// Add a bullet hole's lining faces (triangles and quads), darkened, with all their corners in one go.
+	/// </summary>
+	static void AddLiningFaces( PolygonMesh mesh, Transform tx, List<Vector3[]> polys, Material material, List<int> added )
+	{
+		var local = new List<Vector3>();
+		foreach ( var poly in polys )
+			foreach ( var p in poly ) local.Add( tx.PointToLocal( p ) );
+		var h = mesh.AddVertices( local.ToArray() );
+
+		var first = 0;
+		foreach ( var poly in polys )
+		{
+			var face = poly.Length == 4 ? mesh.AddFace( h[first], h[first + 1], h[first + 2], h[first + 3] ) : mesh.AddFace( h[first], h[first + 1], h[first + 2] );
+			first += poly.Length;
+			added.Add( int.Parse( face.ToString() ) );
+			if ( material is not null ) mesh.SetFaceMaterial( face, material );
+			mesh.TextureAlignToGrid( tx, face );
+			foreach ( var he in mesh.GetFaceEdges( face ) ) mesh.SetVertexColor( he, Shades[0] );
 		}
 	}
 
 	/// <summary>
-	/// Add a face, wound so it faces roughly towards <paramref name="facing"/>.
+	/// The inside of a blast crater, added to a map mesh: the faces DestructionCrater planned, already facing
+	/// into the hole. Returns how many faces it added.
 	/// </summary>
-	static void AddLiningFace( PolygonMesh mesh, Transform tx, Vector3[] corners, Vector3 facing, Material material )
+	int AddCraterLining( MeshComponent mc, DestructionCrater crater, Transform cutterWorld, Material material )
 	{
-		var normal = Vector3.Cross( corners[1] - corners[0], corners[2] - corners[0] );
-		if ( Vector3.Dot( normal, facing ) < 0f ) Array.Reverse( corners );
+		RememberOriginal( mc );
+		var mesh = mc.Mesh;
+		var tx = mc.WorldTransform;
+		var added = new List<int>();
 
-		var local = new Vector3[corners.Length];
-		for ( int i = 0; i < corners.Length; i++ ) local[i] = tx.PointToLocal( corners[i] );
+		// Faces share corners, so the crater is one piece
+		var local = new Vector3[crater.Points.Count];
+		for ( int i = 0; i < local.Length; i++ ) local[i] = tx.PointToLocal( cutterWorld.PointToWorld( crater.Points[i] ) );
 		var h = mesh.AddVertices( local );
 
-		var face = corners.Length == 4 ? mesh.AddFace( h[0], h[1], h[2], h[3] ) : mesh.AddFace( h[0], h[1], h[2] );
-		if ( material is not null ) mesh.SetFaceMaterial( face, material );
-		mesh.TextureAlignToGrid( tx, face );
-		foreach ( var he in mesh.GetFaceEdges( face ) ) mesh.SetVertexColor( he, HoleShade[0] );
+		foreach ( var p in crater.Faces )
+		{
+			// Quads stay quads, anything else (they're convex) becomes a fan of triangles
+			var quad = p.Length == 4;
+			var count = quad ? 1 : p.Length - 2;
+			for ( int k = 0; k < count; k++ )
+			{
+				var face = quad ? mesh.AddFace( h[p[0]], h[p[1]], h[p[2]], h[p[3]] ) : mesh.AddFace( h[p[0]], h[p[k + 1]], h[p[k + 2]] );
+				added.Add( int.Parse( face.ToString() ) );
+				if ( material is not null ) mesh.SetFaceMaterial( face, material );
+				mesh.TextureAlignToGrid( tx, face );
+				foreach ( var he in mesh.GetFaceEdges( face ) ) mesh.SetVertexColor( he, Shades[1] );
+			}
+		}
+
+		// Drop the corners no face used
+		mesh.RemoveBadGeometry();
+		AddToIndex( mc, added );
+		return added.Count;
 	}
 
 	// Vehicles. A car hitting the map hard enough knocks a crater into it; the harder, the bigger. Scripts
@@ -1069,64 +1397,13 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		var bounds = key.GetBounds();
 		var from = bounds.Center;
 		var reach = bounds.Size.Length * 0.5f + 32f;
-		var tr = Scene.Trace.Ray( from, from + heading * reach ).WithTag( "world" ).WithoutTags( "clipping", CraterTag ).Run();
+		var tr = Scene.Trace.Ray( from, from + heading * reach ).WithTag( "world" ).WithoutTags( "clipping" ).Run();
 		if ( !tr.Hit ) return;
 
 		_nextCrash[key] = Time.Now + 0.4f;
 
 		var size = MathX.Remap( speed, CrashSpeed, BigCrashSpeed, 14f, 56f );
 		RequestBlast( tr.HitPosition - tr.Normal * size * 0.35f, size );
-	}
-
-	/// <summary>
-	/// Cut one of the map's meshes and rebuild it. False if the blast didn't touch it.
-	/// </summary>
-	bool CutMapMesh( MeshComponent mc, DestructionBlastShape shape, Transform cutterWorld )
-	{
-		RememberOriginal( mc );
-
-		// The engine's boolean can quietly drop a whole face when one is already full of holes. Check that
-		// no more went than the shape could have taken, and undo the cut if it did. It does the same on
-		// every machine, so they all undo it.
-		var before = Json.Serialize( mc.Mesh );
-		var areaBefore = SurfaceArea( mc );
-		if ( !CutMesh( mc.Mesh, shape, mc.WorldTransform.ToLocal( cutterWorld ) ) ) return false;
-
-		// Only a rebuilt mesh can be measured: that's what's actually drawn
-		Refresh( mc );
-		if ( areaBefore - SurfaceArea( mc ) > MaxLoss( shape ) )
-		{
-			mc.Mesh = Json.Deserialize<PolygonMesh>( before );
-			Refresh( mc );
-			Log.Warning( $"WorldDestruction: undid a cut in {mc.GameObject.Name} that lost geometry outside the hole" );
-			return false;
-		}
-		return true;
-	}
-
-	/// <summary>
-	/// The most surface a cut by this shape can remove: generously, all of its own surface area twice over.
-	/// </summary>
-	static float MaxLoss( DestructionBlastShape shape )
-	{
-		var r = shape.OuterRadius;
-		return 8f * MathF.PI * r * r + 64f;
-	}
-
-	/// <summary>
-	/// The total area of a mesh's drawn triangles. Only meaningful once the mesh has been rebuilt - an edited
-	/// mesh reports nothing until then.
-	/// </summary>
-	static float SurfaceArea( MeshComponent mc )
-	{
-		var tris = new List<Vector3>();
-		foreach ( var face in mc.Mesh.FaceHandles )
-			mc.Mesh.AppendFaceVertices( face, mc.WorldTransform, tris );
-
-		var area = 0f;
-		for ( int i = 0; i + 2 < tris.Count; i += 3 )
-			area += Vector3.Cross( tris[i + 1] - tris[i], tris[i + 2] - tris[i] ).Length * 0.5f;
-		return area;
 	}
 
 	/// <summary>
@@ -1137,123 +1414,288 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		if ( Networking.IsHost && !_originals.ContainsKey( mc ) ) _originals[mc] = Json.Serialize( mc.Mesh );
 	}
 
-	/// <summary>
-	/// Host: cut an earlier crater. Clients never edit craters, so it's replaced with a new network object
-	/// rather than changed in place.
-	/// </summary>
-	void CutCrater( MeshComponent mc, DestructionBlastShape shape, Transform cutterWorld )
-	{
-		var mesh = mc.Mesh;
-		var transform = mc.WorldTransform;
-		if ( !CutMesh( mesh, shape, transform.ToLocal( cutterWorld ) ) ) return;
-
-		var old = mc.GameObject;
-		_craters.Remove( old );
-		old.Destroy();
-
-		if ( CountFaces( mesh ) > 0 ) SpawnCrater( mesh, transform );
-	}
-
-	/// <summary>
-	/// Subtract the blast shape from a mesh, leaving a hole and no inside. False if it didn't touch it.
-	/// </summary>
-	static bool CutMesh( PolygonMesh mesh, DestructionBlastShape shape, Transform cutterLocal )
-	{
-		var facesBefore = CountFaces( mesh );
-		var vertsBefore = CountVertices( mesh );
-
-		mesh.PerformBoolean( shape.Mesh, cutterLocal, PolygonMesh.BooleanOperation.Subtract );
-
-		// Faces the boolean made from the blast shape. For an open shell it can't tell which of them are
-		// inside, so they all go and the crater replaces them. (Scripts can't make lists of face handles, so
-		// they're flagged hidden and then collected in one go.)
-		// Most faces are nowhere near the shape: a distance check against its outer radius skips them cheaply
-		var centre = cutterLocal.Position;
-		var reach = shape.OuterRadius * 1.05f;
-		var reachSquared = reach * reach;
-
-		var removing = 0;
-		foreach ( var face in mesh.FaceHandles )
-		{
-			if ( mesh.GetFaceCenter( face ).DistanceSquared( centre ) > reachSquared ) continue;
-			if ( !shape.IsNearSurface( cutterLocal.PointToLocal( mesh.GetFaceCenter( face ) ) ) ) continue;
-
-			var onSurface = true;
-			foreach ( var v in mesh.GetFaceVertices( face ) )
-			{
-				if ( !shape.IsOnSurface( cutterLocal.PointToLocal( mesh.GetVertexPosition( v ) ) ) )
-				{
-					onSurface = false;
-					break;
-				}
-			}
-			if ( !onSurface ) continue;
-			mesh.SetFaceHidden( face, true );
-			removing++;
-		}
-
-		if ( removing > 0 )
-		{
-			var fromCutter = mesh.FaceHandles.Where( f => mesh.IsFaceHidden( f ) ).ToArray();
-			mesh.RemoveFaces( fromCutter );
-			mesh.RemoveBadGeometry();
-		}
-
-		return CountFaces( mesh ) != facesBefore || CountVertices( mesh ) != vertsBefore;
-	}
-
 	// Counted by LINQ rather than a loop here: script loops are slow, LINQ runs natively.
 	static int CountFaces( PolygonMesh mesh ) => mesh.FaceHandles.Count();
 	static int CountVertices( PolygonMesh mesh ) => mesh.VertexHandles.Count();
 
+	//
+	// Face index. Looking at every face of a mesh to find the ones near a hole gets slower with every hole in
+	// it, so each map mesh gets an index the first time it's cut: each face's bounding sphere, filed by the
+	// grid cell its centre is in, or in a list of its own when it's big. A face keeps its number in the mesh
+	// when others are removed or added, so the index is kept up to date as faces are cut and added rather
+	// than built again. Each machine keeps its own; it only decides which faces to look at.
+	//
+	// (Scripts can't put their own types in collections, so it's parallel lists, one slot per mesh.)
+	//
+
+	const float IndexCell = 64f;
+	readonly Dictionary<MeshComponent, int> _indexSlots = new();
+	readonly List<PolygonMesh> _indexMeshes = new();
+	readonly List<List<float>> _indexBounds = new();
+	readonly List<Dictionary<long, List<int>>> _indexCells = new();
+	readonly List<List<int>> _indexLarge = new();
+
 	/// <summary>
-	/// Host: put a crater mesh in the world and send it to everyone, including anyone who joins later.
+	/// The mesh's slot in the index, filing all its faces if it's new or its mesh was replaced (a cleanup).
 	/// </summary>
-	void SpawnCrater( PolygonMesh mesh, Transform transform )
+	int IndexSlot( MeshComponent mc )
 	{
-		var go = new GameObject( true, "crater" );
-		go.Flags |= GameObjectFlags.NotSaved;
-		go.Tags.Add( "world" );
-		go.Tags.Add( CraterTag );
-		go.WorldTransform = transform;
+		int slot;
+		if ( _indexSlots.ContainsKey( mc ) )
+		{
+			slot = _indexSlots[mc];
+			if ( _indexMeshes[slot] == mc.Mesh ) return slot;
+		}
+		else
+		{
+			slot = _indexMeshes.Count;
+			_indexSlots[mc] = slot;
+			_indexMeshes.Add( null );
+			_indexBounds.Add( new List<float>() );
+			_indexCells.Add( new Dictionary<long, List<int>>() );
+			_indexLarge.Add( new List<int>() );
+		}
 
-		var mc = go.AddComponent<MeshComponent>( false );
-		mc.Collision = MeshComponent.CollisionType.Mesh;
-		mc.SmoothingAngle = 50f;
-		mc.Mesh = mesh;
-		mc.Enabled = true;
+		_indexMeshes[slot] = mc.Mesh;
+		_indexBounds[slot].Clear();
+		_indexCells[slot].Clear();
+		_indexLarge[slot].Clear();
 
-		go.NetworkSpawn();
-		_craters.Add( go );
+		var all = new List<int>();
+		// (A face's ToString is its number. Scripts can't read its Index.)
+		foreach ( var face in mc.Mesh.FaceHandles ) all.Add( int.Parse( face.ToString() ) );
+		IndexFaces( mc, slot, all );
+		return slot;
 	}
 
-	static PolygonMesh BuildCraterMesh( DestructionCrater crater, Transform cutterWorld, Material material )
+	/// <summary>
+	/// File faces just added to a mesh.
+	/// </summary>
+	void AddToIndex( MeshComponent mc, List<int> faces )
 	{
-		var mesh = new PolygonMesh();
-		var handles = mesh.AddVertices( crater.Points.ToArray() );
-		foreach ( var p in crater.Faces )
+		if ( _indexSlots.ContainsKey( mc ) && _indexMeshes[_indexSlots[mc]] == mc.Mesh ) IndexFaces( mc, _indexSlots[mc], faces );
+		else IndexSlot( mc );
+	}
+
+	/// <summary>
+	/// Take out a face that's being removed. (Left in its cell, but marked gone.)
+	/// </summary>
+	void ForgetFace( MeshComponent mc, int index )
+	{
+		if ( !_indexSlots.ContainsKey( mc ) ) return;
+		var bounds = _indexBounds[_indexSlots[mc]];
+		if ( index * 4 + 3 < bounds.Count ) bounds[index * 4 + 3] = -1f;
+	}
+
+	void IndexFaces( MeshComponent mc, int slot, List<int> faces )
+	{
+		var mesh = mc.Mesh;
+		var tx = mc.WorldTransform;
+		var bounds = _indexBounds[slot];
+		var cells = _indexCells[slot];
+		var corners = new List<Vector3>();
+
+		foreach ( var index in faces )
 		{
-			// Quads stay quads. Anything else is convex, so a fan of triangles covers it.
-			if ( p.Length == 4 )
+			var face = mesh.FaceHandleFromIndex( index );
+			if ( mesh.GetFaceEdges( face ).Length < 3 ) continue;
+			var verts = mesh.GetFaceVertices( face );
+
+			corners.Clear();
+			var centre = Vector3.Zero;
+			foreach ( var vert in verts )
 			{
-				var quad = mesh.AddFace( handles[p[0]], handles[p[1]], handles[p[2]], handles[p[3]] );
-				if ( material is not null ) mesh.SetFaceMaterial( quad, material );
+				var w = tx.PointToWorld( mesh.GetVertexPosition( vert ) );
+				corners.Add( w );
+				centre += w;
+			}
+			centre /= corners.Count;
+			var radius = 0f;
+			foreach ( var c in corners ) radius = MathF.Max( radius, c.Distance( centre ) );
+
+			while ( bounds.Count < index * 4 + 4 ) bounds.Add( -1f );
+			bounds[index * 4] = centre.x;
+			bounds[index * 4 + 1] = centre.y;
+			bounds[index * 4 + 2] = centre.z;
+			bounds[index * 4 + 3] = radius;
+
+			if ( radius > IndexCell * 0.5f )
+			{
+				_indexLarge[slot].Add( index );
 				continue;
 			}
 
-			for ( int k = 1; k + 1 < p.Length; k++ )
-			{
-				var tri = mesh.AddFace( handles[p[0]], handles[p[k]], handles[p[k + 1]] );
-				if ( material is not null ) mesh.SetFaceMaterial( tri, material );
-			}
+			var key = CellKey( (int)MathF.Floor( centre.x / IndexCell ), (int)MathF.Floor( centre.y / IndexCell ), (int)MathF.Floor( centre.z / IndexCell ) );
+			if ( !cells.ContainsKey( key ) ) cells[key] = new List<int>();
+			cells[key].Add( index );
 		}
-
-		// Drop the corners no face used
-		mesh.RemoveBadGeometry();
-		mesh.TextureAlignToGrid( cutterWorld );
-		return mesh;
 	}
 
+	static long CellKey( int x, int y, int z ) => ((long)(x + 32768) << 32) | ((long)(y + 32768) << 16) | (long)(z + 32768);
+
+	/// <summary>
+	/// The faces of a mesh that may reach into a sphere, in order.
+	/// </summary>
+	void FacesNear( MeshComponent mc, Vector3 centre, float radius, List<int> output )
+	{
+		var slot = IndexSlot( mc );
+		var bounds = _indexBounds[slot];
+		var cells = _indexCells[slot];
+
+		// Small faces are within half a cell of their centre
+		var reach = radius + IndexCell * 0.5f;
+		var x0 = (int)MathF.Floor( (centre.x - reach) / IndexCell );
+		var y0 = (int)MathF.Floor( (centre.y - reach) / IndexCell );
+		var z0 = (int)MathF.Floor( (centre.z - reach) / IndexCell );
+		var x1 = (int)MathF.Floor( (centre.x + reach) / IndexCell );
+		var y1 = (int)MathF.Floor( (centre.y + reach) / IndexCell );
+		var z1 = (int)MathF.Floor( (centre.z + reach) / IndexCell );
+
+		for ( int x = x0; x <= x1; x++ )
+			for ( int y = y0; y <= y1; y++ )
+				for ( int z = z0; z <= z1; z++ )
+				{
+					var key = CellKey( x, y, z );
+					if ( !cells.ContainsKey( key ) ) continue;
+					foreach ( var index in cells[key] )
+						if ( Reaches( bounds, index, centre, radius ) ) output.Add( index );
+				}
+
+		foreach ( var index in _indexLarge[slot] )
+			if ( Reaches( bounds, index, centre, radius ) ) output.Add( index );
+
+		output.Sort();
+		for ( int i = output.Count - 1; i > 0; i-- )
+			if ( output[i] == output[i - 1] ) output.RemoveAt( i );
+	}
+
+	static bool Reaches( List<float> bounds, int index, Vector3 centre, float radius )
+	{
+		var r = bounds[index * 4 + 3];
+		if ( r < 0f ) return false;
+		var d = new Vector3( bounds[index * 4], bounds[index * 4 + 1], bounds[index * 4 + 2] ).Distance( centre );
+		return d <= radius + r + 0.5f;
+	}
+
+	/// <summary>
+	/// The material of the face of this mesh closest to a point, looking this far around it.
+	/// </summary>
+	Material MaterialAt( MeshComponent mc, Vector3 point, float range )
+	{
+		if ( !IsMapMesh( mc ) ) return null;
+
+		var near = new List<int>();
+		FacesNear( mc, point, range, near );
+
+		var mesh = mc.Mesh;
+		var tx = mc.WorldTransform;
+		var corners = new List<Vector3>();
+		Material best = null;
+		var bestDistance = float.MaxValue;
+		foreach ( var index in near )
+		{
+			var face = mesh.FaceHandleFromIndex( index );
+			if ( mesh.GetFaceEdges( face ).Length < 3 || mesh.IsFaceHidden( face ) ) continue;
+			var verts = mesh.GetFaceVertices( face );
+			var material = mesh.GetFaceMaterial( face );
+			if ( material is null ) continue;
+
+			corners.Clear();
+			foreach ( var vert in verts ) corners.Add( tx.PointToWorld( mesh.GetVertexPosition( vert ) ) );
+			for ( int i = 1; i + 1 < corners.Count; i++ )
+			{
+				var d = DestructionInsideTest.DistanceToTriangle( point, corners[0], corners[i], corners[i + 1] );
+				if ( d >= bestDistance ) continue;
+				bestDistance = d;
+				best = material;
+			}
+		}
+		return best;
+	}
+
+	//
+	// Debris: a few chunks of what was hit thrown out of the hole, and dust. Every machine makes its own - it's
+	// only for show, so it doesn't have to match, and isn't networked.
+	//
+
+	const int MaxDebris = 64;
+	const float DebrisLife = 6f;
+	readonly Queue<GameObject> _debris = new();
+	readonly Queue<float> _debrisDeath = new();
+	Model _chunkModel;
+
+	void SpawnDebris( Vector3 position, Vector3 away, Material material, int count, float size, float speed )
+	{
+		if ( _warming || count <= 0 ) return;
+
+		if ( _chunkModel is null ) _chunkModel = Model.Load( "models/dev/box.vmdl" );
+		if ( _chunkModel is null || _chunkModel.IsError ) return;
+		var unit = MathF.Max( _chunkModel.Bounds.Size.x, 1f );
+
+		for ( int i = 0; i < count; i++ )
+		{
+			var direction = (away + Vector3.Random * 0.8f).Normal;
+			var s = size * Game.Random.Float( 0.5f, 1.2f );
+
+			var go = new GameObject( false, "debris" );
+			go.Flags |= GameObjectFlags.NotSaved;
+			go.NetworkMode = NetworkMode.Never;
+			go.Tags.Add( "debris" );
+			go.WorldPosition = position + direction * s;
+			go.WorldRotation = Rotation.Random;
+			go.WorldScale = new Vector3( 1f, Game.Random.Float( 0.5f, 1f ), Game.Random.Float( 0.35f, 0.8f ) ) * (s / unit);
+
+			var renderer = go.AddComponent<ModelRenderer>();
+			renderer.Model = _chunkModel;
+			if ( material is not null ) renderer.MaterialOverride = material;
+			renderer.Tint = new Color( 0.7f, 0.68f, 0.65f );
+
+			// (A ModelCollider gets no shape at this size, and then the chunk floats away.)
+			var collider = go.AddComponent<BoxCollider>();
+			collider.Scale = _chunkModel.Bounds.Size;
+			var body = go.AddComponent<Rigidbody>();
+			go.Enabled = true;
+
+			body.Velocity = direction * speed * Game.Random.Float( 0.5f, 1f );
+			body.AngularVelocity = Vector3.Random * 12f;
+
+			_debris.Enqueue( go );
+			_debrisDeath.Enqueue( Time.Now + DebrisLife * Game.Random.Float( 0.8f, 1.2f ) );
+		}
+
+		while ( _debris.Count > MaxDebris ) RemoveOldestDebris();
+	}
+
+	void RemoveOldestDebris()
+	{
+		var go = _debris.Dequeue();
+		_debrisDeath.Dequeue();
+		if ( go.IsValid() ) go.Destroy();
+	}
+
+	void ExpireDebris()
+	{
+		while ( _debrisDeath.Count > 0 && _debrisDeath.Peek() < Time.Now ) RemoveOldestDebris();
+	}
+
+	/// <summary>
+	/// A few puffs of the impact dust weapons make on concrete, around a blast.
+	/// </summary>
+	void SpawnDust( Vector3 position, Vector3 away, float radius )
+	{
+		if ( _warming ) return;
+
+		var puffs = radius > 32f ? 4 : 2;
+		for ( int i = 0; i < puffs; i++ )
+		{
+			var direction = (away + Vector3.Random * 0.6f).Normal;
+			var at = position + Vector3.Random.WithZ( 0 ) * radius * 0.4f;
+			var go = GameObject.Clone( DustPrefab, new Transform( at, Rotation.LookAt( direction ), MathF.Max( radius / 16f, 1f ) ) );
+			if ( go.IsValid() ) go.NetworkMode = NetworkMode.Never;
+		}
+	}
+
+	const string DustPrefab = "prefabs/surface/default-bullet.prefab";
 	/// <summary>
 	/// MeshComponent builds its model and collision when it's enabled. Editing the mesh doesn't rebuild it at
 	/// runtime, so switch it off and on.
@@ -1275,50 +1717,30 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 }
 
 /// <summary>
-/// The shape a blast removes: a lumpy, randomly turned ball. Convex, so "how far outside it is this point"
-/// is just the largest distance to any of its face planes.
+/// The shape a blast removes: a lumpy, randomly turned ball, made of flat faces. Convex, so it can be cut out
+/// as a volume.
 /// </summary>
 public sealed class DestructionBlastShape
 {
-	public PolygonMesh Mesh;
 	public Vector3[] Points;
 	public List<int[]> Faces;
 	Vector3[] _normals;
-	float[] _distances;
 	Vector3 _scale;
 
-	/// <summary>
-	/// Could this point (in the shape's space) be on, or the centre of a face on, the shape's surface? The
-	/// surface lies between the ball's inner and outer radius. Cheap, so it's asked first.
-	/// </summary>
 	public float OuterRadius => MathF.Max( _scale.x, MathF.Max( _scale.y, _scale.z ) );
 
-	public bool IsNearSurface( Vector3 p )
-	{
-		var r = new Vector3( p.x / _scale.x, p.y / _scale.y, p.z / _scale.z ).Length;
-		return r <= 1.01f && r >= 0.85f;
-	}
-
 	/// <summary>
-	/// Is this point (in the shape's space) inside the shape, clear of its surface?
+	/// The planes of its faces in the world, facing out: (normal, distance).
 	/// </summary>
-	public bool Contains( Vector3 p )
+	public Vector4[] WorldPlanes( Transform cutterWorld )
 	{
-		var d = float.MinValue;
-		for ( int i = 0; i < _normals.Length; i++ ) d = MathF.Max( d, Vector3.Dot( _normals[i], p ) - _distances[i] );
-		return d < -0.05f;
-	}
-
-	/// <summary>
-	/// Is this point (in the shape's space) on the shape's surface?
-	/// </summary>
-	public bool IsOnSurface( Vector3 p )
-	{
-		if ( !IsNearSurface( p ) ) return false;
-
-		var d = float.MinValue;
-		for ( int i = 0; i < _normals.Length; i++ ) d = MathF.Max( d, Vector3.Dot( _normals[i], p ) - _distances[i] );
-		return MathF.Abs( d ) < 0.05f;
+		var planes = new Vector4[_normals.Length];
+		for ( int i = 0; i < planes.Length; i++ )
+		{
+			var n = (cutterWorld.Rotation * _normals[i]).Normal;
+			planes[i] = new Vector4( n, Vector3.Dot( n, cutterWorld.PointToWorld( Points[Faces[i][0]] ) ) );
+		}
+		return planes;
 	}
 
 	public static DestructionBlastShape Create( float radius, Random rng )
@@ -1358,7 +1780,6 @@ public sealed class DestructionBlastShape
 
 		// Face fronts point along cross(b - a, c - a). Make them all point outwards.
 		var normals = new Vector3[faces.Count];
-		var distances = new float[faces.Count];
 		for ( int k = 0; k < faces.Count; k++ )
 		{
 			var f = faces[k];
@@ -1373,23 +1794,13 @@ public sealed class DestructionBlastShape
 				faces[k] = flipped;
 				n = -n;
 			}
-			n = n.Normal;
-			normals[k] = n;
-			distances[k] = Vector3.Dot( n, points[faces[k][0]] );
+			normals[k] = n.Normal;
 		}
 
 		var pointArray = new Vector3[points.Count];
 		for ( int i = 0; i < pointArray.Length; i++ ) pointArray[i] = points[i];
 
-		var mesh = new PolygonMesh();
-		var handles = mesh.AddVertices( pointArray );
-		foreach ( var f in faces )
-		{
-			if ( f.Length == 3 ) mesh.AddFace( handles[f[0]], handles[f[1]], handles[f[2]] );
-			else mesh.AddFace( handles[f[0]], handles[f[1]], handles[f[2]], handles[f[3]] );
-		}
-
-		return new DestructionBlastShape { Mesh = mesh, Points = pointArray, Faces = faces, _normals = normals, _distances = distances, _scale = scale };
+		return new DestructionBlastShape { Points = pointArray, Faces = faces, _normals = normals, _scale = scale };
 	}
 
 	static int Ring( int segments, int i, int j ) => 1 + (i - 1) * segments + (j % segments);
@@ -1413,9 +1824,9 @@ public sealed class DestructionCrater
 	readonly Dictionary<MeshComponent, Vector3> _surfacePoints = new();
 
 	/// <summary>
-	/// The material of whatever most of the rim cut through - the floor you blasted, not the wall beside it.
+	/// The map mesh most of the rim cut through - the floor you blasted, not the wall beside it - or null.
 	/// </summary>
-	public Material SurfaceMaterial()
+	public MeshComponent SurfaceMesh()
 	{
 		MeshComponent best = null;
 		var most = 0;
@@ -1425,7 +1836,16 @@ public sealed class DestructionCrater
 			most = entry.Value;
 			best = entry.Key;
 		}
-		return best is null ? null : DestructionInsideTest.MaterialNear( best, _surfacePoints[best] / most );
+		return best;
+	}
+
+	/// <summary>
+	/// The middle of where the rim cut through <see cref="SurfaceMesh"/>.
+	/// </summary>
+	public Vector3 SurfacePoint()
+	{
+		var best = SurfaceMesh();
+		return best is null ? Vector3.Zero : _surfacePoints[best] / _surfaceHits[best];
 	}
 
 	public static DestructionCrater Plan( DestructionBlastShape shape, Transform cutterWorld, bool[] inside, DestructionInsideTest test )
@@ -1473,7 +1893,7 @@ public sealed class DestructionCrater
 		Points.Add( cutterWorld.PointToLocal( tr.Hit ? tr.HitPosition : (outside + inside) * 0.5f ) );
 
 		var mc = tr.Hit ? tr.GameObject?.GetComponent<MeshComponent>() : null;
-		if ( mc.IsValid() && !mc.Tags.Has( WorldDestruction.CraterTag ) )
+		if ( mc.IsValid() && mc.Mesh is not null )
 		{
 			_surfaceHits[mc] = (_surfaceHits.ContainsKey( mc ) ? _surfaceHits[mc] : 0) + 1;
 			_surfacePoints[mc] = (_surfacePoints.ContainsKey( mc ) ? _surfacePoints[mc] : Vector3.Zero) + tr.HitPosition;
@@ -1586,63 +2006,27 @@ public sealed class DestructionInsideTest
 	}
 
 	/// <summary>
-	/// The material of the map surface nearest a point, so a crater matches what it was blasted into.
-	/// Traces come in towards the point from around it, since a blast centre often sits right on a surface.
+	/// The map surface nearest a point. Traces come in towards the point from around it, since a blast centre
+	/// often sits right on a surface.
 	/// </summary>
-	public Material NearestMaterial( Vector3 point, float range )
+	public SceneTraceResult NearestSurface( Vector3 point, float range )
 	{
 		var bestDistance = float.MaxValue;
-		var bestPosition = Vector3.Zero;
-		MeshComponent bestMesh = null;
-
+		SceneTraceResult best = default;
 		foreach ( var dir in Directions )
 		{
 			var tr = Trace( point + dir * range, point );
 			if ( !tr.Hit ) continue;
 
 			var distance = tr.HitPosition.Distance( point );
-			if ( distance >= bestDistance ) continue;
-
-			var mc = tr.GameObject?.GetComponent<MeshComponent>();
-			if ( !mc.IsValid() || mc.Mesh is null ) continue;
-
+			if ( distance >= bestDistance || tr.GameObject?.GetComponent<MeshComponent>() is null ) continue;
 			bestDistance = distance;
-			bestPosition = tr.HitPosition;
-			bestMesh = mc;
-		}
-
-		return bestMesh is null ? null : MaterialNear( bestMesh, bestPosition );
-	}
-
-	/// <summary>
-	/// The material of the face of this mesh closest to a point.
-	/// </summary>
-	public static Material MaterialNear( MeshComponent mc, Vector3 point )
-	{
-		var mesh = mc.Mesh;
-		var tris = new List<Vector3>();
-		Material best = null;
-		var bestDistance = float.MaxValue;
-		foreach ( var face in mesh.FaceHandles )
-		{
-			if ( mesh.IsFaceHidden( face ) ) continue;
-			var material = mesh.GetFaceMaterial( face );
-			if ( material is null ) continue;
-
-			tris.Clear();
-			mesh.AppendFaceVertices( face, mc.WorldTransform, tris );
-			for ( int i = 0; i + 2 < tris.Count; i += 3 )
-			{
-				var d = DistanceToTriangle( point, tris[i], tris[i + 1], tris[i + 2] );
-				if ( d >= bestDistance ) continue;
-				bestDistance = d;
-				best = material;
-			}
+			best = tr;
 		}
 		return best;
 	}
 
-	static float DistanceToTriangle( Vector3 p, Vector3 a, Vector3 b, Vector3 c )
+	public static float DistanceToTriangle( Vector3 p, Vector3 a, Vector3 b, Vector3 c )
 	{
 		// Distance to the plane when the point lies over the triangle, otherwise to the nearest corner.
 		// Good enough for picking a material.

@@ -59,6 +59,36 @@ public static class DestructionPolygon
 	}
 
 	/// <summary>
+	/// The part of a polygon where a x + b y &lt;= c. When a and b are about zero - the line comes from a plane
+	/// lying in the polygon's own plane - it's all of it or none, by whether c is clearly above zero there, so a
+	/// face lying on a volume's surface is never cut by it.
+	/// </summary>
+	public static Vector2[] ClipLinear( Vector2[] poly, float a, float b, float c )
+	{
+		if ( a * a + b * b < 0.000001f )
+		{
+			var mid = Vector2.Zero;
+			foreach ( var p in poly ) mid += p;
+			mid /= poly.Length;
+			return c - (a * mid.x + b * mid.y) > 0.02f ? poly : new Vector2[0];
+		}
+
+		var result = new List<Vector2>();
+		for ( int i = 0; i < poly.Length; i++ )
+		{
+			var p = poly[i];
+			var q = poly[(i + 1) % poly.Length];
+			var sp = c - (a * p.x + b * p.y);
+			var sq = c - (a * q.x + b * q.y);
+			var pIn = sp >= 0f;
+			var qIn = sq >= 0f;
+			if ( pIn ) result.Add( p );
+			if ( pIn != qIn ) result.Add( p + (q - p) * (sp / (sp - sq)) );
+		}
+		return result.ToArray();
+	}
+
+	/// <summary>
 	/// A convex polygon minus a convex hole, as convex pieces: for each edge of the hole, what lies outside it
 	/// and inside all the edges before it. Never has a hole in the middle, which faces can't.
 	/// </summary>
@@ -77,6 +107,24 @@ public static class DestructionPolygon
 			rest = ClipHalfPlane( rest, a, b, false );
 		}
 		return pieces;
+	}
+
+	/// <summary>
+	/// The polygon without corners that lie on a side (clipping leaves them where a cut passes through a
+	/// corner). Fewer than three left means it has no area.
+	/// </summary>
+	public static Vector2[] WithoutStraightCorners( Vector2[] poly )
+	{
+		var result = new List<Vector2>( poly );
+		for ( int i = 0; i < result.Count && result.Count >= 3; )
+		{
+			var a = result[(i + result.Count - 1) % result.Count];
+			var b = result[i];
+			var c = result[(i + 1) % result.Count];
+			if ( MathF.Abs( Cross( b - a, c - a ) ) < 0.0005f ) result.RemoveAt( i );
+			else i++;
+		}
+		return result.ToArray();
 	}
 
 	/// <summary>
