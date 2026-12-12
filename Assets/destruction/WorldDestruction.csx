@@ -51,14 +51,20 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	const float FrameBudgetMs = 8f;
 
 	/// <summary>
-	/// The game scene's system, kept in a one-slot array because scripts can't have static fields that change.
+	/// Every scene's system. There can be more than one - loading a mounted map (a Source map, say) builds it
+	/// in a scene of its own first - so the current one is looked up by scene. (Scripts can't use
+	/// GetSystem&lt;T&gt; on their own types, or have static fields that change.)
 	/// </summary>
-	static readonly GameObjectSystem[] _active = new GameObjectSystem[1];
+	static readonly List<GameObjectSystem> _systems = new();
 
 	public static WorldDestruction GetCurrent()
 	{
-		var system = _active[0] as WorldDestruction;
-		return system is not null && system.Scene.IsValid() && system.Scene == Game.ActiveScene ? system : null;
+		var active = Game.ActiveScene;
+		foreach ( var system in _systems )
+		{
+			if ( system.Scene == active && system is WorldDestruction found && !active.IsEditor ) return found;
+		}
+		return null;
 	}
 
 	// Queued blasts and bullet holes, in the order the host sent them. Script types can't be generic arguments, so
@@ -95,14 +101,14 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 	public WorldDestruction( Scene scene ) : base( scene )
 	{
-		if ( !scene.IsEditor ) _active[0] = this;
+		_systems.Add( this );
 		Listen( GameObjectSystem.Stage.StartUpdate, 0, ProcessQueue, "WorldDestruction" );
 	}
 
 	public override void Dispose()
 	{
 		// Don't keep the scene alive after it's gone
-		if ( _active[0] == this ) _active[0] = null;
+		_systems.Remove( this );
 		base.Dispose();
 	}
 
@@ -266,8 +272,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 	void ProcessQueue()
 	{
-		// A hotload brings a fresh static slot, so claim it again
-		if ( !Scene.IsEditor && _active[0] != this ) _active[0] = this;
+		// A hotload brings a fresh, empty list
+		if ( !_systems.Contains( this ) ) _systems.Add( this );
 
 		if ( !_warmedUp && !Scene.IsEditor )
 		{
