@@ -588,6 +588,7 @@ public sealed class DestructionCompiledMap
 		RestoreBlocks();
 		if ( changed.Count == 0 ) return;
 
+		_hiding.Clear();
 		Show( changed, true );
 		_workWhere = 0;
 		for ( int s = 0; s < _shapes.Count; s++ )
@@ -785,9 +786,29 @@ public sealed class DestructionCompiledMap
 		foreach ( var b in blocks ) RemoveBlock( b );
 		if ( swapped.Count == 0 ) return;
 
-		Show( swapped, false );
+		// The new pieces take a few frames to be drawn. Until then the originals stay, or there'd be a flash of
+		// nothing.
+		_hiding.AddRange( swapped );
+		_hideIn = FramesToDraw;
 		UpdateCollision();
 		Version++;
+	}
+
+	/// <summary>
+	/// How many frames it can take before something with a new model is drawn (2 or 3 were seen).
+	/// </summary>
+	public const int FramesToDraw = 4;
+	readonly List<int> _hiding = new();
+	int _hideIn;
+
+	/// <summary>
+	/// Every frame: hide the originals of pieces that are being drawn by now.
+	/// </summary>
+	public void Update()
+	{
+		if ( _hiding.Count == 0 || --_hideIn > 0 ) return;
+		Show( _hiding, false );
+		_hiding.Clear();
 	}
 
 	readonly Dictionary<string, Material> _litMaterials = new();

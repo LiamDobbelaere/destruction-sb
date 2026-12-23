@@ -1,7 +1,8 @@
 //
 // The shape of a hole, and its lining.
 //
-// Every hole is a convex volume made of flat faces: a lumpy ball for a blast, a cone or a tube for a bullet. Cutting
+// Every hole is a convex volume made of flat faces: a rough chunk for a blast (several of
+// them, one after another), a cone or a tube for a bullet. Cutting
 // it out of the map's faces leaves edges on the volume's surface: the hole's rim. The lining is whatever part of the
 // volume's own surface is behind the map faces the rim is on. It's worked out from the rim alone, so wherever a face
 // was cut there's lining right behind the cut, whatever's behind it in the map - a solid wall, or nothing at all.
@@ -46,41 +47,70 @@ public sealed class DestructionTopology
 	}
 
 	/// <summary>
-	/// The corners of a ball of radius 1, ring by ring between its poles.
+	/// The smallest convex shape around some points, as triangles: every three points with all the others behind
+	/// them. For a dozen points or so. Four of them (nearly) in one plane can leave it open: then they're moved a
+	/// little, and it tries again.
 	/// </summary>
-	public static Vector3[] BallPoints( int segments, int rings )
+	public static DestructionTopology Hull( Vector3[] points )
 	{
-		var points = new List<Vector3>();
-		points.Add( Vector3.Up );
-		for ( int i = 1; i < rings; i++ )
+		var middle = Vector3.Zero;
+		foreach ( var p in points ) middle += p;
+		middle /= points.Length;
+		for ( int attempt = 0; attempt < 4; attempt++ )
 		{
-			var theta = MathF.PI * i / rings;
-			for ( int j = 0; j < segments; j++ )
+			// (Around its middle, because far from the map's there aren't many decimals left)
+			var faces = HullFaces( points.Select( p => p - middle ).ToArray() );
+			if ( IsClosed( faces ) ) return From( faces, points );
+			for ( int i = 0; i < points.Length; i++ ) points[i] += (points[i] - middle) * (0.004f * ((i * 7 + attempt) % 5));
+		}
+		return null;
+	}
+
+	/// <summary>
+	/// Does every edge have a face on both sides?
+	/// </summary>
+	static bool IsClosed( List<int[]> faces )
+	{
+		var edges = new Dictionary<int, int>();
+		foreach ( var f in faces )
+		{
+			for ( int k = 0; k < f.Length; k++ )
 			{
-				var phi = MathF.Tau * j / segments;
-				points.Add( new Vector3( MathF.Sin( theta ) * MathF.Cos( phi ), MathF.Sin( theta ) * MathF.Sin( phi ), MathF.Cos( theta ) ) );
+				var a = f[k];
+				var b = f[(k + 1) % f.Length];
+				var key = Math.Min( a, b ) * 1024 + Math.Max( a, b );
+				edges[key] = edges.ContainsKey( key ) ? edges[key] + 1 : 1;
 			}
 		}
-		points.Add( Vector3.Down );
-		return points.ToArray();
+		foreach ( var count in edges.Values )
+			if ( count != 2 ) return false;
+		return faces.Count >= 4;
 	}
 
-	public static DestructionTopology Ball( int segments, int rings )
+	static List<int[]> HullFaces( Vector3[] points )
 	{
-		var points = BallPoints( segments, rings );
-		var last = points.Length - 1;
 		var faces = new List<int[]>();
-		for ( int j = 0; j < segments; j++ )
-		{
-			faces.Add( new int[] { 0, Ring( segments, 1, j ), Ring( segments, 1, j + 1 ) } );
-			for ( int i = 1; i < rings - 1; i++ )
-				faces.Add( new int[] { Ring( segments, i, j ), Ring( segments, i, j + 1 ), Ring( segments, i + 1, j + 1 ), Ring( segments, i + 1, j ) } );
-			faces.Add( new int[] { last, Ring( segments, rings - 1, j ), Ring( segments, rings - 1, j + 1 ) } );
-		}
-		return From( faces, points );
+		for ( int a = 0; a < points.Length; a++ )
+			for ( int b = a + 1; b < points.Length; b++ )
+			{
+				var edge = points[b] - points[a];
+				for ( int c = b + 1; c < points.Length; c++ )
+				{
+					var n = Vector3.Cross( edge, points[c] - points[a] );
+					var w = Vector3.Dot( n, points[a] );
+					if ( w < 0f ) { n = -n; w = -w; }
+					var outermost = true;
+					for ( int i = 0; i < points.Length; i++ )
+					{
+						if ( Vector3.Dot( n, points[i] ) <= w || i == a || i == b || i == c ) continue;
+						outermost = false;
+						break;
+					}
+					if ( outermost ) faces.Add( new int[] { a, b, c } );
+				}
+			}
+		return faces;
 	}
-
-	static int Ring( int segments, int i, int j ) => 1 + (i - 1) * segments + (j % segments);
 
 	/// <summary>
 	/// A bullet hole: a ring of corners in front of the surface, then either a ring behind it (a tube) or a ring
@@ -120,23 +150,7 @@ public sealed class DestructionVolume
 	public float Inner;
 	public float Outer;
 
-	// For a ball: how it's turned and stretched. Undoing that makes it round again, which settles whether something
-	// near its surface is in it far better than the two spheres above.
-	bool _round;
-	Rotation _turn;
-	Vector3 _stretch;
-	float _thinnest;
-	/// <summary>A round ball's flat faces are at least this far out, when its corners are at 1.</summary>
-	const float Flattest = 0.92f;
 	int _separating;
-
-	public void SetRound( Rotation turn, Vector3 stretch )
-	{
-		_round = true;
-		_turn = turn.Inverse;
-		_stretch = stretch;
-		_thinnest = MathF.Min( stretch.x, MathF.Min( stretch.y, stretch.z ) );
-	}
 
 	public static DestructionVolume Create( Vector3[] points, DestructionTopology topology )
 	{
@@ -184,16 +198,9 @@ public sealed class DestructionVolume
 
 		// Its plane misses the volume altogether
 		var flat = Vector3.Cross( corners[1] - corners[0], corners[2] - corners[0] ).Normal;
-		var reach = _round ? (_turn * flat * _stretch).Length : Outer;
-		if ( flat.Length > 0.5f && corners.Count == 3 && MathF.Abs( Vector3.Dot( flat, Centre - corners[0] ) ) > reach ) return -1;
+		if ( flat.Length > 0.5f && corners.Count == 3 && MathF.Abs( Vector3.Dot( flat, Centre - corners[0] ) ) > Outer ) return -1;
 		// A big one can't be inside, and is quicker to cut than to test
 		if ( size > Outer ) return 0;
-		if ( _round )
-		{
-			var round = (_turn * (middle - Centre) / _stretch).Length;
-			if ( round - size / _thinnest > 1f ) return -1;
-			if ( round + size / _thinnest < Flattest ) return 1;
-		}
 
 		var normals = Normals;
 		var distances = Distances;
@@ -304,8 +311,10 @@ public static class DestructionLining
 			byFace[rimFace[i]].Add( i );
 		}
 
-		// A sliver of rim - another hole's edge just showing - can't tell what the rest of a face is like. Better
-		// that those go by the faces around them.
+		// A sliver of rim - a corner just under the surface, or another hole's edge just showing - tells what's in
+		// that corner, but not what the rest of the face is like. Better that that goes by the faces around it.
+		var sliver = new bool[faces.Count];
+		var rest = new List<Vector3[]>[faces.Count];
 		for ( int j = 0; j < faces.Count; j++ )
 		{
 			if ( byFace[j] is null ) continue;
@@ -313,7 +322,7 @@ public static class DestructionLining
 			foreach ( var i in byFace[j] ) length += rim[i * 3].Distance( rim[i * 3 + 1] );
 			var size = 0f;
 			for ( int k = 1; k < faces[j].Length; k++ ) size = MathF.Max( size, volume.Points[faces[j][k]].Distance( volume.Points[faces[j][0]] ) );
-			if ( length < size * 0.1f ) byFace[j] = null;
+			sliver[j] = length < size * 0.12f;
 		}
 
 		// Faces the rim doesn't cross are like whatever's next to them: how strongly their neighbours say they're
@@ -338,12 +347,28 @@ public static class DestructionLining
 			{
 				var facing = To2D( rim[i * 3 + 2], u, v );
 				if ( facing.Length < 0.02f ) continue;
-				a.Add( To2D( rim[i * 3] - origin, u, v ) );
-				b.Add( To2D( rim[i * 3 + 1] - origin, u, v ) );
-				front.Add( facing.Normal );
+				var from = To2D( rim[i * 3] - origin, u, v );
+				var to = To2D( rim[i * 3 + 1] - origin, u, v );
+				facing = facing.Normal;
+
+				// The surface is in a lot of pieces, so a straight bit of rim is too. Join them up again.
+				for ( int s = a.Count - 1; s >= 0; s-- )
+				{
+					if ( Vector2.Dot( front[s], facing ) < 0.9999f ) continue;
+					if ( (a[s] - to).Length < 0.03f ) to = b[s];
+					else if ( (b[s] - from).Length < 0.03f ) from = a[s];
+					else continue;
+					a.RemoveAt( s );
+					b.RemoveAt( s );
+					front.RemoveAt( s );
+				}
+				a.Add( from );
+				b.Add( to );
+				front.Add( facing );
 			}
-			if ( a.Count == 0 ) continue;
-			done[j] = true;
+			if ( a.Count == 0 ) { sliver[j] = true; continue; }
+			done[j] = !sliver[j];
+			if ( sliver[j] ) rest[j] = new List<Vector3[]>();
 
 			var whole = new Vector2[f.Length];
 			for ( int k = 0; k < whole.Length; k++ ) whole[k] = To2D( volume.Points[f[k]] - origin, u, v );
@@ -364,22 +389,26 @@ public static class DestructionLining
 				}
 			}
 
+			var large = DestructionPolygon.Area2( whole ) * 0.25f;
 			foreach ( var cell in cells )
 			{
 				var middle = Vector2.Zero;
 				foreach ( var p in cell ) middle += p;
-				if ( !IsBehind( middle / cell.Length, a, b, front ) ) continue;
+				var unsure = sliver[j] && DestructionPolygon.Area2( cell ) > large;
+				if ( !unsure && !IsBehind( middle / cell.Length, a, b, front ) ) continue;
 
 				var poly = new Vector3[cell.Length];
 				for ( int k = 0; k < poly.Length; k++ ) poly[k] = origin + u * cell[cell.Length - 1 - k].x + v * cell[cell.Length - 1 - k].y;
-				output.Add( poly );
+				if ( unsure ) rest[j].Add( poly );
+				else output.Add( poly );
 			}
+			if ( sliver[j] ) continue;
 
 			// What it says about the faces next to it. Close to the rim that's easily wrong, so it counts for less.
 			var across = volume.Topology.Neighbours[j];
 			for ( int k = 0; k < f.Length; k++ )
 			{
-				if ( byFace[across[k]] is not null ) continue;
+				if ( byFace[across[k]] is not null && !sliver[across[k]] ) continue;
 				var mid = (whole[k] + whole[(k + 1) % f.Length]) * 0.5f;
 				var sure = float.MaxValue;
 				for ( int s = 0; s < a.Count; s++ ) sure = MathF.Min( sure, DistanceTo( mid, a[s], b[s] ) );
@@ -410,13 +439,32 @@ public static class DestructionLining
 
 			foreach ( var g in group )
 			{
+				if ( rest[g] is not null )
+				{
+					foreach ( var cell in rest[g] )
+						if ( IsBehindAny( cell, rim ) ) output.Add( cell );
+					continue;
+				}
 				var f = faces[g];
 				var poly = new Vector3[f.Length];
 				for ( int k = 0; k < poly.Length; k++ ) poly[k] = volume.Points[f[f.Length - 1 - k]];
-				output.Add( poly );
+				if ( IsBehindAny( poly, rim ) ) output.Add( poly );
 			}
 		}
 		return output;
+	}
+
+	/// <summary>
+	/// Is this behind any of the surfaces the hole is cut in? If it's in front of them all, it's out in the open.
+	/// </summary>
+	static bool IsBehindAny( Vector3[] poly, List<Vector3> rim )
+	{
+		var middle = Vector3.Zero;
+		foreach ( var p in poly ) middle += p;
+		middle /= poly.Length;
+		for ( int i = 0; i < rim.Count; i += 3 )
+			if ( Vector3.Dot( middle - rim[i], rim[i + 2] ) < 0f ) return true;
+		return false;
 	}
 
 	static float DistanceTo( Vector2 p, Vector2 a, Vector2 b )

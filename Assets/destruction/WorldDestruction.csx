@@ -67,16 +67,23 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 	// Queued blasts and bullet holes, in the order the host sent them. Script types can't be generic arguments, so
 	// these are parallel queues rather than a queue of objects:
-	//  - blast: A = (position, radius)
+	//  - blast: A = (position on the surface, radius), B = (surface normal, how deep a crater, or minus the
+	//    thickness of the wall it goes through). The same for one in soil.
 	//  - bullet hole: A = (position on the surface, radius), B = (surface normal, pit depth, or minus the
 	//    thickness of the skin it goes through)
 	const int KindBlast = 0;
 	const int KindHole = 1;
+	const int KindSoil = 2;
+	/// <summary>A blast in a hole that's already there.</summary>
+	const int KindDeeper = 3;
+	/// <summary>A piece of wall with nothing holding it any more: the outline is which.</summary>
+	const int KindLoose = 4;
 	readonly Queue<int> _pendingKinds = new();
 	readonly Queue<int> _pendingIds = new();
 	readonly Queue<Vector4> _pendingA = new();
 	readonly Queue<Vector4> _pendingB = new();
 	readonly Queue<int> _pendingSeeds = new();
+	readonly Queue<string> _pendingOutlines = new();
 	int _nextId = 1;
 
 	/// <summary>
@@ -184,7 +191,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// </summary>
 	void SyncJoined()
 	{
-		if ( _joined.Count == 0 || _pendingIds.Count > 0 ) return;
+		if ( _joined.Count == 0 || _pendingIds.Count > 0 || _parts.Count > 0 ) return;
 
 		foreach ( var channel in _joined )
 		{
@@ -214,11 +221,78 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		var system = GetCurrent();
 		if ( system is null || !system._enabled ) return;
 
-		Send( KindBlast, system._nextId++, new Vector4( position, radius.Clamp( MinRadius, MaxRadius ) ), Vector4.Zero, Game.Random.Int( 1, int.MaxValue - 1 ) );
+		system.SendBlasts( position, radius.Clamp( MinRadius, MaxRadius ) );
 	}
 
+	/// <summary>
+	/// Host: find the surfaces a blast reaches - the floor, and the wall next to it - and send a hole in each.
+	/// </summary>
+	void SendBlasts( Vector3 position, float radius )
+	{
+		var points = new List<Vector3>();
+		var normals = new List<Vector3>();
+		var distances = new List<float>();
+		var kinds = new List<int>();
+		for ( int x = -1; x <= 1; x++ )
+			for ( int y = -1; y <= 1; y++ )
+				for ( int z = -1; z <= 1; z++ )
+				{
+					if ( x == 0 && y == 0 && z == 0 ) continue;
+					var look = new Vector3( x, y, z ).Normal;
+					// (From a little behind it, because it's often right on a surface)
+					var tr = TraceMap( position - look * 2f, position + look * radius );
+					if ( !tr.Hit || tr.StartedSolid ) continue;
+
+					// Straight at it is nearest
+					var straight = TraceMap( position + tr.Normal * 2f, position - tr.Normal * radius );
+					if ( straight.Hit && !straight.StartedSolid && Vector3.Dot( straight.Normal, tr.Normal ) > 0.95f ) tr = straight;
+
+					var distance = position.Distance( tr.HitPosition );
+					var same = -1;
+					for ( int i = 0; i < normals.Count; i++ )
+						if ( Vector3.Dot( normals[i], tr.Normal ) > 0.6f ) same = i;
+					if ( same >= 0 && distances[same] <= distance ) continue;
+					if ( same < 0 )
+					{
+						same = points.Count;
+						points.Add( default ); normals.Add( default ); distances.Add( 0 ); kinds.Add( KindBlast );
+					}
+					points[same] = tr.HitPosition;
+					normals[same] = tr.Normal;
+					distances[same] = distance;
+					var mc = tr.GameObject?.GetComponent<MeshComponent>();
+					kinds[same] = IsMapMesh( mc ) && !IsOriginalFace( mc, tr.HitPosition, tr.Normal ) ? KindDeeper
+						: IsSoil( tr.Surface?.ResourceName ?? "" ) ? KindSoil : KindBlast;
+				}
+
+		if ( points.Count == 0 ) Log.Info( $"WorldDestruction: blast at {position} touched nothing" );
+		var nearest = 0;
+		for ( int i = 1; i < points.Count; i++ )
+			if ( distances[i] < distances[nearest] ) nearest = i;
+		for ( int i = 0; i < points.Count; i++ )
+		{
+			// The inside of an old hole faces every way. Only the nearest bit of it counts.
+			if ( i != nearest && kinds[i] == KindDeeper ) continue;
+
+			// What's left of it by the time it gets there
+			var size = MathF.Sqrt( MathF.Max( radius * radius - distances[i] * distances[i], 0f ) );
+			if ( size < MathF.Max( MinRadius, radius * 0.4f ) - 0.01f ) continue;
+
+			var thickness = MeasureThickness( points[i], normals[i] );
+			var depth = thickness <= size * 1.1f ? -thickness : size * (kinds[i] == KindSoil ? 0.45f : 0.6f);
+			Send( kinds[i], _nextId++, new Vector4( points[i], size ), new Vector4( normals[i], depth ), Game.Random.Int( 1, int.MaxValue - 1 ), "" );
+
+			if ( depth < 0f && kinds[i] == KindBlast ) RememberWall( points[i], normals[i], thickness );
+			CheckLoose( points[i], size );
+		}
+	}
+
+	SceneTraceResult TraceMap( Vector3 from, Vector3 to ) => Scene.Trace.Ray( from, to ).WithTag( "world" ).WithoutTags( DestructionCompiledMap.NotSolid ).Run();
+
+	static bool IsSoil( string surface ) => surface.Contains( "grass" ) || surface.Contains( "dirt" ) || surface.Contains( "sand" ) || surface.Contains( "mud" ) || surface.Contains( "gravel" ) || surface.Contains( "snow" );
+
 	[Rpc.Broadcast( NetFlags.HostOnly )]
-	static void Send( int kind, int id, Vector4 a, Vector4 b, int seed )
+	static void Send( int kind, int id, Vector4 a, Vector4 b, int seed, string outline )
 	{
 		var system = GetCurrent();
 		if ( system is null ) return;
@@ -228,6 +302,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		system._pendingA.Enqueue( a );
 		system._pendingB.Enqueue( b );
 		system._pendingSeeds.Enqueue( seed );
+		system._pendingOutlines.Enqueue( outline );
 	}
 
 	void Global.IExplosionEvents.OnExploded( ExplosionEvent e, GameObject explosion )
@@ -273,7 +348,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			if ( piece is null ) return;
 			system._index.Forget( piece.Mesh );
 			piece.Mesh = Json.Deserialize<PolygonMesh>( json );
-			Refresh( piece );
+			system.Refresh( piece );
 			return;
 		}
 
@@ -283,7 +358,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			if ( mc.GameObject.Id.ToString() != key ) continue;
 			system._index.Forget( mc.Mesh );
 			mc.Mesh = Json.Deserialize<PolygonMesh>( json );
-			Refresh( mc );
+			system.Refresh( mc );
 			return;
 		}
 	}
@@ -311,6 +386,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		var system = GetCurrent();
 		system?._compiled.Restore();
 		system?.RemoveCraterLights();
+		system?.RemoveChunks();
 	}
 
 	static bool IsPiece( MeshComponent mc ) => mc.GameObject.Name.StartsWith( DestructionCompiledMap.PieceName );
@@ -353,6 +429,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		}
 
 		if ( _compiled.IsGone ) ForgetMap();
+		_compiled.Update();
+		UpdateStandIns();
 
 		if ( Networking.IsHost && !Scene.IsEditor )
 		{
@@ -370,37 +448,48 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		}
 
 		UpdateDebris();
+		UpdateChunks();
 		if ( Networking.IsHost ) SyncJoined();
-		if ( _pendingIds.Count == 0 )
+		if ( _pendingIds.Count == 0 && _parts.Count == 0 )
 		{
+			if ( Networking.IsHost && FindLoose() ) return;
 			if ( _enabled ) GetReady();
 			return;
 		}
 
 		RealTimeSince started = 0;
-		while ( _pendingIds.Count > 0 && started * 1000f < FrameBudgetMs )
+		while ( (_pendingIds.Count > 0 || _parts.Count > 0) && started * 1000f < FrameBudgetMs )
 		{
+			if ( _parts.Count > 0 )
+			{
+				BlastNext();
+				continue;
+			}
+
 			var kind = _pendingKinds.Peek();
 			var a = _pendingA.Peek();
 			var b = _pendingB.Peek();
 			var seed = _pendingSeeds.Peek();
 			var position = new Vector3( a.x, a.y, a.z );
 
-			var volume = kind == KindHole ? HoleVolume( position, a.w, new Vector3( b.x, b.y, b.z ), b.w, seed ) : BlastVolume( position, a.w, seed );
+			var normal = new Vector3( b.x, b.y, b.z );
 
 			// On a compiled map, the pieces around a hole may still have to be built. Then the hole waits.
-			if ( !_compiled.Prepare( volume.Centre, volume.Outer + 1f, FrameBudgetMs * 2f ) ) break;
+			var reach = kind == KindLoose ? a.w + 4f : kind == KindHole ? a.w * 2f + MathF.Abs( b.w ) + 2f : BlastReach( a.w, b.w );
+			if ( !_compiled.Prepare( position, reach, FrameBudgetMs * 2f ) ) break;
 
 			var id = _pendingIds.Dequeue();
 			_pendingKinds.Dequeue();
 			_pendingA.Dequeue();
 			_pendingB.Dequeue();
 			_pendingSeeds.Dequeue();
+			var outline = _pendingOutlines.Dequeue();
 
 			try
 			{
-				if ( kind == KindHole ) PunchHole( volume, position, a.w, new Vector3( b.x, b.y, b.z ) );
-				else Blast( id, volume, position, a.w );
+				if ( kind == KindHole ) PunchHole( HoleVolume( position, a.w, normal, b.w, seed ), position, a.w, normal );
+				else if ( kind == KindLoose ) DropPiece( position, normal, a.w, b.w, outline );
+				else StartBlast( id, position, a.w, normal, b.w, kind, seed );
 				_applied++;
 			}
 			catch ( Exception e )
@@ -417,6 +506,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	{
 		_compiled.Remove();
 		RemoveCraterLights();
+		RemoveChunks();
 		ForgetDamage();
 		_compiled = new DestructionCompiledMap( Scene, _index );
 		_watchListAge = 999f;
@@ -426,11 +516,15 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 	void ClearQueue()
 	{
+		// (What's been cut out so far still has to show)
+		_parts.Clear();
+		FinishCut();
 		_pendingKinds.Clear();
 		_pendingIds.Clear();
 		_pendingA.Clear();
 		_pendingB.Clear();
 		_pendingSeeds.Clear();
+		_pendingOutlines.Clear();
 	}
 
 	/// <summary>
@@ -442,6 +536,9 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		_originals.Clear();
 		_baseFaces.Clear();
 		_recentHoles.Clear();
+		_wallPosition.Clear(); _wallNormal.Clear(); _wallThickness.Clear();
+		_checkPosition.Clear(); _checkRadius.Clear();
+		_looking = false;
 		_holePosition.Clear(); _holeNormal.Clear(); _holeRadius.Clear(); _holeDepth.Clear(); _holeThickness.Clear(); _holeSeed.Clear();
 	}
 
@@ -492,14 +589,20 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			PunchHole( HoleVolume( top, ChipRadius, Vector3.Up, ChipDepth, 1 ), top, ChipRadius, Vector3.Up );
 			var beside = top + Vector3.Forward * 16f;
 			PunchHole( HoleVolume( beside, PunctureRadius, Vector3.Up, -70f, 2 ), beside, PunctureRadius, Vector3.Up );
-			Blast( 0, BlastVolume( top + Vector3.Left * 16f, 16f, 3 ), top + Vector3.Left * 16f, 16f );
-			Blast( 0, BlastVolume( top + Vector3.Left * 8f, 16f, 4 ), top + Vector3.Left * 8f, 16f );
+			StartBlast( 0, top + Vector3.Left * 16f, 30f, Vector3.Up, 10f, KindBlast, 3 );
+			while ( _parts.Count > 0 ) BlastNext();
+			StartBlast( 0, top + Vector3.Left * 8f, 16f, Vector3.Up, -64f, KindDeeper, 4 );
+			while ( _parts.Count > 0 ) BlastNext();
+			DropPiece( top + Vector3.Right * 20f, Vector3.Up, 12f, 64f, "-4,-4;4,-4;4,4;-4,4" );
 			MeasureThickness( top + Vector3.Right * 16f, Vector3.Up );
 		}
 		catch ( Exception e )
 		{
 			Log.Warning( $"WorldDestruction: warm-up failed: {e.Message}" );
 		}
+		_parts.Clear();
+		_dirty.Clear();
+		_blastDepth = 0f;
 		_warming = false;
 
 		if ( mc is not null )
@@ -532,56 +635,165 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		return mesh;
 	}
 
-	/// <summary>
-	/// The lumpy, randomly turned ball a blast takes out of the world.
-	/// </summary>
-	DestructionVolume BlastVolume( Vector3 position, float radius, int seed )
-	{
-		if ( _ball is null )
-		{
-			_ball = DestructionTopology.Ball( 12, 8 );
-			_ballPoints = DestructionTopology.BallPoints( 12, 8 );
-			_bigBall = DestructionTopology.Ball( 16, 10 );
-			_bigBallPoints = DestructionTopology.BallPoints( 16, 10 );
-		}
+	//
+	// Blasts
+	//
+	// Things don't break in neat bowls. A wall loses a shallow layer around the hole, the hole itself is angular, and
+	// lumps come off its edge. So a blast takes out several rough convex chunks, one after another; each is cut and
+	// lined on its own, which also cuts the linings of the ones before it. Soil has no edges to break: it gets a wide,
+	// shallow bowl and a lump or two.
+	//
+	// The chunks are spread over frames. Nothing shows until the last is out: meshes are only rebuilt then.
+	//
 
-		// Squash it a bit, so blasts don't all look the same
+	// The chunks still to take out of the blast being made: their corners
+	readonly List<Vector3[]> _parts = new();
+	int _blastId;
+	Vector3 _blastPosition;
+	Vector3 _blastNormal;
+	float _blastRadius;
+	float _blastDepth;
+	bool _blastSoil;
+	float _blastMs;
+	float _blastWorst;
+	int _blastFaces;
+	float _blastRim;
+	Material _blastMaterial;
+
+	/// <summary>
+	/// How far from its position a blast can cut.
+	/// </summary>
+	static float BlastReach( float radius, float depth ) => MathF.Max( radius * 1.5f, MathF.Abs( depth ) + radius * 0.5f ) + 4f;
+
+	void StartBlast( int id, Vector3 position, float radius, Vector3 normal, float depth, int kind, int seed )
+	{
+		var soil = kind == KindSoil;
+		_blastId = id;
+		_blastPosition = position;
+		_blastNormal = normal;
+		_blastRadius = radius;
+		_blastDepth = depth;
+		_blastSoil = soil;
+		_blastMs = 0f;
+		_blastWorst = 0f;
+		_blastFaces = 0;
+		_blastRim = 0f;
+		_blastMaterial = null;
+		_parts.Clear();
+
 		var rng = new Random( seed );
-		var scale = new Vector3( 0.85f + rng.NextSingle() * 0.3f, 0.85f + rng.NextSingle() * 0.3f, 0.85f + rng.NextSingle() * 0.3f ) * radius;
-		var rotation = Rotation.From( rng.NextSingle() * 360f, rng.NextSingle() * 360f, rng.NextSingle() * 360f );
-		var ball = radius > 64f ? _bigBallPoints : _ballPoints;
-		var points = new Vector3[ball.Length];
-		for ( int i = 0; i < points.Length; i++ ) points[i] = position + rotation * (ball[i] * scale);
-		var volume = DestructionVolume.Create( points, radius > 64f ? _bigBall : _ball );
-		volume.SetRound( rotation, scale );
-		return volume;
+		var through = depth < 0f;
+		var deep = MathF.Abs( depth );
+		var u = FrameU( normal );
+		var v = Vector3.Cross( normal, u );
+
+		// The layer that comes off around it
+		if ( kind == KindBlast && radius >= 28f )
+			AddPart( rng, position, u, v, normal, radius * 1.12f, MathF.Min( radius * (0.05f + rng.NextSingle() * 0.05f), deep * 0.35f ), false, 7, 0.24f );
+
+		// The hole itself
+		AddPart( rng, position, u, v, normal, radius * (soil ? 0.98f : through ? 0.82f : 0.9f), deep, through, soil ? 9 : 7, soil ? 0.08f : 0.2f );
+
+		// Lumps off its edge
+		var lumps = kind == KindDeeper || radius < 14f ? 1 : soil || radius < 40f ? 2 : 3;
+		SpawnDust( position + normal * radius * 0.3f, normal, radius );
+
+		var turn = rng.NextSingle() * MathF.Tau;
+		for ( int i = 0; i < lumps; i++ )
+		{
+			var angle = turn + (i + rng.NextSingle() * 0.6f) * MathF.Tau / lumps;
+			var out1 = u * MathF.Cos( angle ) + v * MathF.Sin( angle );
+			var size = radius * ((through ? 0.26f : 0.32f) + rng.NextSingle() * 0.2f);
+			var at = position + out1 * radius * ((through ? 0.7f : 0.58f) + rng.NextSingle() * 0.2f);
+			var goes = through && rng.NextSingle() < 0.6f;
+			AddPart( rng, at, u, v, normal, size, goes ? deep : MathF.Min( deep * (0.3f + rng.NextSingle() * 0.35f), size ), goes, 5, 0.25f );
+		}
 	}
 
-	DestructionTopology _ball;
-	DestructionTopology _bigBall;
-	Vector3[] _ballPoints;
-	Vector3[] _bigBallPoints;
+	/// <summary>
+	/// A rough chunk to take out: an uneven ring of corners just in front of the surface, narrowing to a few at the
+	/// bottom, or carrying on out of the other side. No two corners at quite the same height: a flat side with more
+	/// than three corners would confuse the hull.
+	/// </summary>
+	void AddPart( Random rng, Vector3 position, Vector3 u, Vector3 v, Vector3 n, float radius, float depth, bool through, int corners, float rough )
+	{
+		var points = new List<Vector3>();
+		var turn = rng.NextSingle() * MathF.Tau;
+		var proud = MathF.Max( 1f, radius * 0.06f );
+		AddRing( points, rng, position, u, v, n, turn, radius, rough, corners, proud, proud * 0.6f );
+		if ( through )
+		{
+			AddRing( points, rng, position, u, v, n, turn + 0.4f, radius * 0.92f, rough, corners - 1, -depth - proud * 1.6f, proud * 0.6f );
+		}
+		else
+		{
+			AddRing( points, rng, position, u, v, n, turn + 0.4f, radius * 0.72f, rough, corners - 2, -depth * 0.62f, depth * 0.12f );
+			AddRing( points, rng, position, u, v, n, turn + 1f, radius * 0.34f, rough, 3, -depth, depth * 0.1f );
+		}
+		_parts.Add( points.ToArray() );
+	}
 
-	void Blast( int id, DestructionVolume volume, Vector3 position, float radius )
+	static void AddRing( List<Vector3> points, Random rng, Vector3 position, Vector3 u, Vector3 v, Vector3 n, float turn, float radius, float rough, int corners, float height, float uneven )
+	{
+		for ( int i = 0; i < corners; i++ )
+		{
+			var angle = turn + (i + (rng.NextSingle() - 0.5f) * 0.6f) * MathF.Tau / corners;
+			var r = radius * (1f + (rng.NextSingle() * 2f - 1f) * rough);
+			points.Add( position + (u * MathF.Cos( angle ) + v * MathF.Sin( angle )) * r + n * (height + rng.NextSingle() * uneven) );
+		}
+	}
+
+	/// <summary>
+	/// Take out the next chunk of the blast being made, and finish it if that was the last.
+	/// </summary>
+	void BlastNext()
 	{
 		RealTimeSince timer = 0;
-		var touched = Carve( volume, radius, Shades[1] );
-		var carvedMs = timer * 1000f;
-		if ( _rimFace.Count > 0 ) LightCrater( radius );
-		if ( touched.Count == 0 )
+		var points = _parts[0];
+		_parts.RemoveAt( 0 );
+		try
 		{
-			if ( !_warming ) Log.Info( $"WorldDestruction: blast {id} at {position} touched nothing" );
-			LastTimings = $"blast r={radius:0}: touched nothing, {carvedMs:0.0}ms";
-			return;
+			var shape = DestructionTopology.Hull( points );
+			_liningFaces = 0;
+			if ( shape is not null ) Carve( DestructionVolume.Create( points, shape ), _blastRadius, _blastSoil ? SoilShade : Shades[1] );
+			_blastFaces += _liningFaces;
+			if ( shape is not null && _rimMaterial is not null && _rimAway.Length > _blastRim )
+			{
+				_blastRim = _rimAway.Length;
+				_blastMaterial = _rimMaterial;
+			}
 		}
+		catch ( Exception e )
+		{
+			Log.Warning( $"WorldDestruction: blast {_blastId} failed: {e.Message}" );
+		}
+		if ( _parts.Count == 0 ) FinishBlast();
+		_blastMs += timer * 1000f;
+		_blastWorst = MathF.Max( _blastWorst, timer * 1000f );
+		if ( _parts.Count == 0 ) LastTimings = $"blast r={_blastRadius:0} depth {_blastDepth:0}: {_blastMs:0.0}ms, longest part {_blastWorst:0.0}ms, lining {_blastFaces} faces";
+	}
 
-		WakePhysics( position, radius * 2f );
-		var away = _rimAway.Length > 0.01f ? _rimAway.Normal : Vector3.Up;
-		SpawnDebris( position + away * radius * 0.5f, away, _rimMaterial, (int)MathX.Remap( radius, 8f, 64f, 4f, 14f ), MathX.Remap( radius, 8f, 64f, 2f, 6f ), MathX.Remap( radius, 8f, 64f, 150f, 450f ) );
-		SpawnDust( position + away * radius * 0.3f, away, radius );
+	void FinishBlast()
+	{
+		var touched = _dirty.Count;
+		FinishCut();
+		if ( touched == 0 || _warming ) return;
 
-		if ( !_warming ) Log.Info( $"WorldDestruction: blast {id} at {position} r={radius:0}: cut {touched.Count} meshes, lining {_liningFaces} faces" );
-		LastTimings = $"blast r={radius:0}: {_carveTimings}, effects {timer * 1000f - carvedMs:0.0}ms ({touched.Count} meshes, lining {_liningFaces} faces)";
+		if ( _blastDepth > 0f ) LightCrater( _blastPosition, _blastNormal, _blastRadius );
+		WakePhysics( _blastPosition, _blastRadius * 2f );
+		var radius = _blastRadius;
+		SpawnDebris( _blastPosition + _blastNormal * radius * 0.3f, _blastNormal, _blastMaterial, (int)MathX.Remap( radius, 8f, 64f, 4f, 14f ), MathX.Remap( radius, 8f, 64f, 2f, 6f ), MathX.Remap( radius, 8f, 64f, 150f, 450f ) );
+		Log.Info( $"WorldDestruction: blast {_blastId} at {_blastPosition} r={radius:0}: cut {touched} meshes, lining {_blastFaces} faces" );
+	}
+
+	/// <summary>The meshes that have been cut, but not rebuilt yet.</summary>
+	readonly HashSet<MeshComponent> _dirty = new();
+
+	void FinishCut()
+	{
+		foreach ( var mc in _dirty )
+			if ( mc.IsValid() ) Refresh( mc );
+		_dirty.Clear();
 	}
 
 	static bool IsMapMesh( MeshComponent mc ) => mc.IsValid() && mc.Enabled && mc.Mesh is not null && mc.Tags.Has( "world" );
@@ -746,7 +958,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			_holeRadius[i] = wider;
 
 			_holesThisSecond++;
-			Send( KindHole, _nextId++, new Vector4( _holePosition[i], _holeRadius[i] ), new Vector4( _holeNormal[i], _holeDepth[i] ), _holeSeed[i] );
+			Send( KindHole, _nextId++, new Vector4( _holePosition[i], _holeRadius[i] ), new Vector4( _holeNormal[i], _holeDepth[i] ), _holeSeed[i], "" );
+			if ( _holeDepth[i] < 0f ) CheckLoose( _holePosition[i], 24f );
 			return;
 		}
 
@@ -792,7 +1005,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		_holeThickness.Add( thickness );
 		_holeSeed.Add( seed );
 
-		Send( KindHole, _nextId++, new Vector4( position, radius ), new Vector4( normal, depth ), seed );
+		Send( KindHole, _nextId++, new Vector4( position, radius ), new Vector4( normal, depth ), seed, "" );
 	}
 
 	/// <summary>
@@ -847,7 +1060,9 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		for ( int i = 0; i < HoleSides; i++ )
 		{
 			var a = spin + MathF.Tau * i / HoleSides;
-			var arm = u * (MathF.Cos( a ) * radius * stretch) + v * (MathF.Sin( a ) * radius / stretch);
+			// (Uneven, but not so much that it isn't convex any more)
+			var jag = 0.86f + 0.28f * rng.NextSingle();
+			var arm = (u * (MathF.Cos( a ) * stretch) + v * (MathF.Sin( a ) / stretch)) * radius * jag;
 			points[i] = position + arm * wider + n * proud;
 			points[HoleSides + i] = through ? position + arm - n * (depth + 1f) : position + arm * 0.55f - n * depth * 0.75f;
 		}
@@ -871,6 +1086,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	{
 		RealTimeSince timer = 0;
 		var touched = Carve( volume, radius, Shades[0] );
+		FinishCut();
 		var carvedMs = timer * 1000f;
 		if ( touched.Count > 0 )
 		{
@@ -890,13 +1106,10 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	const int MaxCraterLights = 24;
 	readonly List<PointLight> _craterLights = new();
 
-	void LightCrater( float radius )
+	void LightCrater( Vector3 position, Vector3 normal, float radius )
 	{
-		if ( _warming || _rimAway.Normal.z < 0.7f || !Scene.GetAllComponents<LightProbeVolume>().Any() ) return;
-
-		var middle = Vector3.Zero;
-		for ( int i = 0; i < _rimFace.Count; i++ ) middle += _rim[i * 3];
-		AddCraterLight( middle / _rimFace.Count - _rimAway.Normal * 2f, radius );
+		if ( normal.z < 0.7f || !Scene.GetAllComponents<LightProbeVolume>().Any() ) return;
+		AddCraterLight( position - normal * 2f, radius );
 	}
 
 	void AddCraterLight( Vector3 position, float radius )
@@ -981,7 +1194,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	readonly List<List<int>> _sectionTags = new();
 
 	/// <summary>
-	/// Cut a volume out of every map mesh it reaches, line what's left, and rebuild them. <paramref name="size"/> is
+	/// Cut a volume out of every map mesh it reaches, and line what's left. They're rebuilt by
+	/// <see cref="FinishCut"/>. <paramref name="size"/> is
 	/// roughly how big it is. Returns the meshes that changed.
 	/// </summary>
 	List<MeshComponent> Carve( DestructionVolume volume, float size, Color32 shade )
@@ -1038,12 +1252,29 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 				_rimMaterial = entry.Key;
 			}
 			var texture = _rimMaterial is not null && _rimTexture.ContainsKey( _rimMaterial ) ? _rimTexture[_rimMaterial] : new Vector2( 1f / 128f, 1f / 128f );
-			AddLining( target, DestructionLining.Build( volume, _rimFace, _rim ), _rimMaterial, texture, shade );
+			var lining = DestructionLining.Build( volume, _rimFace, _rim );
+			AddLining( target, lining, _rimMaterial, texture, shade );
+			if ( _collecting )
+			{
+				// The other side of what closes the hole closes the piece
+				foreach ( var poly in lining )
+				{
+					var n = Vector3.Cross( poly[1] - poly[0], poly[2] - poly[0] );
+					var back = new Vector3[poly.Length];
+					var coords = new Vector2[poly.Length];
+					for ( int k = 0; k < back.Length; k++ )
+					{
+						back[k] = poly[back.Length - 1 - k];
+						coords[k] = LiningTexture( back[k], n, texture );
+					}
+					Collect( back, coords, _rimMaterial, shade );
+				}
+			}
 		}
 		var linedMs = timer * 1000f;
 
-		foreach ( var mc in touched ) Refresh( mc );
-		_carveTimings = $"cut {cutMs:0.0}ms, lining {linedMs - cutMs:0.0}ms, rebuild {timer * 1000f - linedMs:0.0}ms";
+		foreach ( var mc in touched ) _dirty.Add( mc );
+		_carveTimings = $"cut {cutMs:0.0}ms, lining {linedMs - cutMs:0.0}ms";
 		return touched;
 	}
 
@@ -1090,6 +1321,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			// Wholly inside: an older lining this hole swallows, say. Just goes.
 			if ( where > 0 )
 			{
+				if ( _collecting ) Collect( corners.ToArray(), mesh.GetFaceTextureCoords( face ), mesh.GetFaceMaterial( face ), ShadeOf( mesh, index ) );
 				removed.Add( index );
 				continue;
 			}
@@ -1118,6 +1350,16 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			{
 				tris.Clear();
 				mesh.AppendFaceVertices( face, tx, tris );
+				// (A face added since the mesh was last rebuilt has no triangles yet)
+				if ( tris.Count == 0 )
+				{
+					for ( int k = 1; k + 1 < corners.Count; k++ )
+					{
+						tris.Add( corners[0] );
+						tris.Add( corners[k] );
+						tris.Add( corners[k + 1] );
+					}
+				}
 				for ( int i = 0; i + 2 < tris.Count; i += 3 )
 				{
 					var tri = new Vector3[] { tris[i], tris[i + 1], tris[i + 2] };
@@ -1137,6 +1379,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			{
 				var hole = PartInside( volume, crossing, subjects[s], subjectFrames[s * 3], subjectFrames[s * 3 + 1], subjectFrames[s * 3 + 2], material, subjectMaps[s], IsLiningShade( shade ) );
 				holes.Add( hole );
+				if ( _collecting && hole is not null ) CollectPart( hole, subjectFrames[s * 3], subjectFrames[s * 3 + 1], subjectFrames[s * 3 + 2], material, subjectMaps[s], shade );
 				hit |= hole is not null;
 			}
 			if ( !hit ) continue;
@@ -1523,6 +1766,9 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// </summary>
 	static readonly Color32[] Shades = { new Color( 0.35f, 0.33f, 0.31f ).ToColor32(), new Color( 0.5f, 0.47f, 0.44f ).ToColor32() };
 
+	/// <summary>Turns grass, or whatever's on top, into something like the earth under it.</summary>
+	static readonly Color32 SoilShade = new Color( 0.5f, 0.34f, 0.24f ).ToColor32();
+
 	/// <summary>
 	/// Add a hole's lining to a map mesh, with the texture the same size as on the surface around it.
 	/// </summary>
@@ -1652,7 +1898,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		_nextCrash[key] = Time.Now + 0.4f;
 
 		var size = MathX.Remap( speed, CrashSpeed, BigCrashSpeed, 14f, 56f );
-		RequestBlast( tr.HitPosition - tr.Normal * size * 0.35f, size );
+		RequestBlast( tr.HitPosition + tr.Normal, size );
 	}
 
 	/// <summary>
@@ -1774,6 +2020,465 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		}
 	}
 
+	//
+	// Loose pieces. When holes cut a lump of wall off from everything around it, it falls.
+	//
+	// The host looks at the wall from the front, as a grid of what's still there and what isn't, and finds the parts
+	// that don't connect to the edge of the picture. (A bridge narrower than the grid is too thin to hold anything.) It
+	// sends their outlines, and every machine cuts them out like any other hole, so what's left of the wall is lined
+	// where they were attached. What was in the hole becomes a thing of its own that falls. Each machine lets it fall
+	// by itself, like debris, so it doesn't get in anybody's way.
+	//
+
+	const int MaxChunks = 16;
+	const float ChunkLife = 25f;
+	readonly List<GameObject> _chunks = new();
+	readonly List<float> _chunkDeath = new();
+	readonly List<float> _chunkSpeed = new();
+	readonly List<float> _chunkSize = new();
+	/// <summary>When it's out of its hole, or 0 if it is already.</summary>
+	readonly List<float> _chunkFree = new();
+	const float PushSpeed = 110f;
+
+	// Host: walls with holes through them, and where to look for loose pieces
+	readonly List<Vector3> _wallPosition = new();
+	readonly List<Vector3> _wallNormal = new();
+	readonly List<float> _wallThickness = new();
+	readonly List<Vector3> _checkPosition = new();
+	readonly List<float> _checkRadius = new();
+
+	// The picture being made: how many cells across, and which have something in them
+	const int LooseCells = 40;
+	bool _looking;
+	Vector3 _lookOrigin;
+	Vector3 _lookU;
+	Vector3 _lookV;
+	Vector3 _lookNormal;
+	float _lookThickness;
+	float _lookCell;
+	int[] _lookGrid;
+	readonly List<MeshComponent> _lookMeshes = new();
+	readonly List<int> _lookMesh = new();
+	readonly List<int> _lookFace = new();
+	int _lookAt;
+
+	void RememberWall( Vector3 position, Vector3 normal, float thickness )
+	{
+		// The first hole in it knows best: later ones may be on its broken edges
+		for ( int i = 0; i < _wallPosition.Count; i++ )
+		{
+			var height = Vector3.Dot( position - _wallPosition[i], _wallNormal[i] );
+			if ( Vector3.Dot( _wallNormal[i], normal ) > 0.7f && height < 4f && height > -_wallThickness[i] - 4f && _wallPosition[i].Distance( position ) < 512f ) return;
+		}
+		_wallPosition.Add( position );
+		_wallNormal.Add( normal );
+		_wallThickness.Add( thickness );
+	}
+
+	void CheckLoose( Vector3 position, float radius )
+	{
+		if ( _wallPosition.Count == 0 ) return;
+		_looking = false;
+
+		// Once is enough for a lot of hits in the same place
+		for ( int i = 0; i < _checkPosition.Count; i++ )
+		{
+			if ( _checkPosition[i].Distance( position ) > radius * 0.5f || _checkRadius[i] < radius * 0.8f ) continue;
+			return;
+		}
+		_checkPosition.Add( position );
+		_checkRadius.Add( radius );
+	}
+
+	/// <summary>
+	/// Host, once everything is cut: look for loose pieces where holes were made. A few milliseconds a frame; true if
+	/// there was something to do.
+	/// </summary>
+	bool FindLoose()
+	{
+		if ( _checkPosition.Count == 0 ) return false;
+		if ( !_looking && !StartLooking( _checkPosition[0], _checkRadius[0] ) )
+		{
+			_checkPosition.RemoveAt( 0 );
+			_checkRadius.RemoveAt( 0 );
+			return true;
+		}
+
+		RealTimeSince timer = 0;
+		var corners = new List<Vector2>();
+		for ( ; _lookAt < _lookFace.Count; _lookAt++ )
+		{
+			if ( timer * 1000f > 4f ) return true;
+			var mc = _lookMeshes[_lookMesh[_lookAt]];
+			if ( !mc.IsValid() ) continue;
+			var face = mc.Mesh.FaceHandleFromIndex( _lookFace[_lookAt] );
+			if ( mc.Mesh.GetFaceEdges( face ).Length < 3 ) continue;
+
+			corners.Clear();
+			var nearest = float.MinValue;
+			var furthest = float.MaxValue;
+			foreach ( var vert in mc.Mesh.GetFaceVertices( face ) )
+			{
+				var p = mc.WorldTransform.PointToWorld( mc.Mesh.GetVertexPosition( vert ) ) - _lookOrigin;
+				var height = Vector3.Dot( p, _lookNormal );
+				nearest = MathF.Max( nearest, height );
+				furthest = MathF.Min( furthest, height );
+				corners.Add( new Vector2( Vector3.Dot( p, _lookU ), Vector3.Dot( p, _lookV ) ) / _lookCell );
+			}
+			// Part of the wall, and not something that only runs into it
+			if ( nearest > 2f || furthest < -_lookThickness - 2f ) continue;
+			Draw( corners );
+		}
+
+		_looking = false;
+		_checkPosition.RemoveAt( 0 );
+		_checkRadius.RemoveAt( 0 );
+		SendLoose();
+		return true;
+	}
+
+	bool StartLooking( Vector3 position, float radius )
+	{
+		var wall = -1;
+		for ( int i = 0; i < _wallPosition.Count; i++ )
+		{
+			var offset = position - _wallPosition[i];
+			var height = Vector3.Dot( offset, _wallNormal[i] );
+			if ( height > 3f || height < -_wallThickness[i] - 3f || (offset - _wallNormal[i] * height).Length > 512f ) continue;
+			// (Walls can have a thin layer on them that's a wall by itself)
+			if ( wall < 0 || _wallThickness[i] > _wallThickness[wall] ) wall = i;
+		}
+		if ( wall < 0 ) return false;
+
+		_lookNormal = _wallNormal[wall];
+		_lookThickness = _wallThickness[wall];
+		_lookU = FrameU( _lookNormal );
+		_lookV = Vector3.Cross( _lookNormal, _lookU );
+		_lookCell = MathF.Max( radius * 4.5f / LooseCells, 2.5f );
+		_lookOrigin = position - _lookNormal * Vector3.Dot( position - _wallPosition[wall], _lookNormal ) - (_lookU + _lookV) * _lookCell * LooseCells * 0.5f;
+		_lookGrid = new int[LooseCells * LooseCells];
+		_lookMeshes.Clear();
+		_lookMesh.Clear();
+		_lookFace.Clear();
+		_lookAt = 0;
+
+		var middle = _lookOrigin + (_lookU + _lookV) * _lookCell * LooseCells * 0.5f - _lookNormal * _lookThickness * 0.5f;
+		var reach = _lookCell * LooseCells * 0.71f + _lookThickness * 0.5f;
+		var faces = new List<int>();
+		foreach ( var go in Scene.FindInPhysics( new Sphere( middle, reach ) ) )
+		{
+			var mc = go.GetComponent<MeshComponent>();
+			if ( !IsMapMesh( mc ) || _lookMeshes.Contains( mc ) ) continue;
+			faces.Clear();
+			_index.Near( mc.Mesh, mc.WorldTransform, middle, reach, faces );
+			foreach ( var f in faces )
+			{
+				_lookMesh.Add( _lookMeshes.Count );
+				_lookFace.Add( f );
+			}
+			_lookMeshes.Add( mc );
+		}
+		_looking = true;
+		return true;
+	}
+
+	/// <summary>
+	/// Fill in the cells whose middle is in this convex polygon, whichever way round it is.
+	/// </summary>
+	void Draw( List<Vector2> poly )
+	{
+		var min = poly[0];
+		var max = poly[0];
+		foreach ( var p in poly )
+		{
+			min = Vector2.Min( min, p );
+			max = Vector2.Max( max, p );
+		}
+		var x0 = Math.Max( (int)MathF.Ceiling( min.x - 0.5f ), 0 );
+		var x1 = Math.Min( (int)MathF.Floor( max.x - 0.5f ), LooseCells - 1 );
+		var y0 = Math.Max( (int)MathF.Ceiling( min.y - 0.5f ), 0 );
+		var y1 = Math.Min( (int)MathF.Floor( max.y - 0.5f ), LooseCells - 1 );
+		if ( y0 > y1 ) return;
+		var points = poly.ToArray();
+		for ( int x = x0; x <= x1; x++ )
+		{
+			var span = Span( points, x + 0.5f );
+			for ( int y = Math.Max( y0, (int)MathF.Ceiling( span.x - 0.5f ) ); y <= y1 && y + 0.5f <= span.y; y++ ) _lookGrid[y * LooseCells + x] = 1;
+		}
+	}
+
+	void SendLoose()
+	{
+		// Everything that connects to the edge of the picture is held. (There's a wall around the picture, mostly.)
+		var open = new List<int>();
+		for ( int i = 0; i < LooseCells; i++ )
+		{
+			open.Add( i );
+			open.Add( (LooseCells - 1) * LooseCells + i );
+			open.Add( i * LooseCells );
+			open.Add( i * LooseCells + LooseCells - 1 );
+		}
+		foreach ( var cell in open )
+			if ( _lookGrid[cell] == 1 ) Fill( cell, 2 );
+
+		for ( int start = 0; start < _lookGrid.Length; start++ )
+		{
+			if ( _lookGrid[start] != 1 ) continue;
+			var cells = Fill( start, 2 );
+
+			var points = new List<Vector2>();
+			foreach ( var cell in cells )
+			{
+				var x = cell % LooseCells;
+				var y = cell / LooseCells;
+				points.Add( new Vector2( x - 0.3f, y - 0.3f ) * _lookCell );
+				points.Add( new Vector2( x + 1.3f, y - 0.3f ) * _lookCell );
+				points.Add( new Vector2( x + 1.3f, y + 1.3f ) * _lookCell );
+				points.Add( new Vector2( x - 0.3f, y + 1.3f ) * _lookCell );
+			}
+			var hull = ConvexOutline( points );
+			if ( hull.Count < 3 ) continue;
+			var middle = Vector2.Zero;
+			foreach ( var p in hull ) middle += p;
+			middle /= hull.Count;
+			var radius = 0f;
+			var outline = new List<string>();
+			foreach ( var p in hull )
+			{
+				radius = MathF.Max( radius, (p - middle).Length );
+				outline.Add( $"{Written( p.x - middle.x )},{Written( p.y - middle.y )}" );
+			}
+			var position = _lookOrigin + _lookU * middle.x + _lookV * middle.y;
+			Send( KindLoose, _nextId++, new Vector4( position, radius + _lookThickness ), new Vector4( _lookNormal, _lookThickness ), 0, string.Join( ";", outline ) );
+		}
+	}
+
+	static string Written( float x ) => x.ToString( "0.00", System.Globalization.CultureInfo.InvariantCulture );
+
+	/// <summary>
+	/// Mark a cell, and everything it connects to side by side. Returns them all.
+	/// </summary>
+	List<int> Fill( int start, int mark )
+	{
+		var cells = new List<int>();
+		cells.Add( start );
+		_lookGrid[start] = mark;
+		for ( int i = 0; i < cells.Count; i++ )
+		{
+			var x = cells[i] % LooseCells;
+			if ( x > 0 ) FillNext( cells, cells[i] - 1, mark );
+			if ( x < LooseCells - 1 ) FillNext( cells, cells[i] + 1, mark );
+			if ( cells[i] >= LooseCells ) FillNext( cells, cells[i] - LooseCells, mark );
+			if ( cells[i] < LooseCells * (LooseCells - 1) ) FillNext( cells, cells[i] + LooseCells, mark );
+		}
+		return cells;
+	}
+
+	void FillNext( List<int> cells, int cell, int mark )
+	{
+		if ( _lookGrid[cell] != 1 ) return;
+		_lookGrid[cell] = mark;
+		cells.Add( cell );
+	}
+
+	/// <summary>
+	/// The convex outline of some points, counter-clockwise.
+	/// </summary>
+	static List<Vector2> ConvexOutline( List<Vector2> points )
+	{
+		var sorted = points.OrderBy( p => p.x ).ThenBy( p => p.y ).ToList();
+		var hull = new List<Vector2>();
+		for ( int pass = 0; pass < 2; pass++ )
+		{
+			var first = hull.Count;
+			foreach ( var p in sorted )
+			{
+				while ( hull.Count >= first + 2 )
+				{
+					var a = hull[hull.Count - 2];
+					var b = hull[hull.Count - 1];
+					if ( (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) > 0.01f ) break;
+					hull.RemoveAt( hull.Count - 1 );
+				}
+				hull.Add( p );
+			}
+			hull.RemoveAt( hull.Count - 1 );
+			sorted.Reverse();
+		}
+		return hull;
+	}
+
+	// What's taken out while cutting a loose piece: polygons with their texture coordinates, material and shade
+	bool _collecting;
+	readonly List<Vector3[]> _collected = new();
+	readonly List<Vector2[]> _collectedCoords = new();
+	readonly List<Material> _collectedMaterials = new();
+	readonly List<Color32> _collectedShades = new();
+
+	void Collect( Vector3[] poly, Vector2[] coords, Material material, Color32 shade )
+	{
+		_collected.Add( poly );
+		_collectedCoords.Add( coords );
+		_collectedMaterials.Add( material );
+		_collectedShades.Add( shade );
+	}
+
+	void CollectPart( Vector2[] part, Vector3 origin, Vector3 u, Vector3 v, Material material, Vector3[] map, Color32 shade )
+	{
+		var poly = new Vector3[part.Length];
+		var coords = new Vector2[part.Length];
+		for ( int k = 0; k < poly.Length; k++ )
+		{
+			poly[k] = To3D( part[k], origin, u, v );
+			if ( map is not null ) coords[k] = MapTexture( map, part[k] );
+		}
+		Collect( poly, coords, material, shade );
+	}
+
+	/// <summary>
+	/// Cut a loose piece of a wall out, and let it fall.
+	/// </summary>
+	void DropPiece( Vector3 position, Vector3 normal, float reach, float thickness, string outline )
+	{
+		var u = FrameU( normal );
+		var v = Vector3.Cross( normal, u );
+		var corners = outline.Split( ';' );
+		var points = new Vector3[corners.Length * 2];
+		for ( int i = 0; i < corners.Length; i++ )
+		{
+			var parts = corners[i].Split( ',' );
+			var at = position + u * parts[0].ToFloat() + v * parts[1].ToFloat();
+			points[i] = at + normal * 2.1f;
+			points[corners.Length + i] = at - normal * (thickness + 2.1f);
+		}
+
+		_collected.Clear(); _collectedCoords.Clear(); _collectedMaterials.Clear(); _collectedShades.Clear();
+		_collecting = true;
+		try
+		{
+			Carve( DestructionVolume.Create( points, DestructionTopology.Hole( true, points, corners.Length ) ), reach, Shades[1] );
+		}
+		finally
+		{
+			_collecting = false;
+		}
+		FinishCut();
+		if ( _collected.Count >= 4 ) SpawnChunk( normal, thickness );
+	}
+
+	void SpawnChunk( Vector3 normal, float thickness )
+	{
+		var points = new List<Vector3>();
+		foreach ( var poly in _collected ) points.AddRange( poly );
+		var box = BBox.FromPoints( points );
+		var size = box.Size.Length;
+		var middle = box.Center;
+
+		var chunk = new PolygonMesh();
+		var h = chunk.AddVertices( points.Select( p => p - middle ).ToArray() );
+		var first = 0;
+		for ( int i = 0; i < _collected.Count; i++ )
+		{
+			var count = _collected[i].Length;
+			var uvs = _collectedCoords[i];
+			for ( int k = 1; k + 1 < count; k++ )
+			{
+				var face = chunk.AddFace( h[first], h[first + k], h[first + k + 1] );
+				if ( int.Parse( face.ToString() ) < 0 ) continue;
+				if ( _collectedMaterials[i] is not null ) chunk.SetFaceMaterial( face, _collectedMaterials[i] );
+				if ( uvs is not null && uvs.Length == count )
+				{
+					var coords = new List<Vector2>();
+					coords.Add( uvs[0] );
+					coords.Add( uvs[k] );
+					coords.Add( uvs[k + 1] );
+					chunk.SetFaceTextureCoords( face, coords );
+				}
+				if ( IsLiningShade( _collectedShades[i] ) )
+					foreach ( var he in chunk.GetFaceEdges( face ) ) chunk.SetVertexColor( he, _collectedShades[i] );
+			}
+			first += count;
+		}
+		// (Crumbs aren't worth it)
+		if ( _warming || size < 8f ) return;
+
+		var go = new GameObject( false, "destruction chunk" );
+		go.Flags |= GameObjectFlags.NotSaved;
+		go.NetworkMode = NetworkMode.Never;
+		go.Tags.Add( LooseningTag );
+		go.WorldPosition = middle;
+		var part = go.AddComponent<MeshComponent>();
+		part.Collision = MeshComponent.CollisionType.Hull;
+		part.SmoothingAngle = 0f;
+		part.Mesh = chunk;
+		var body = go.AddComponent<Rigidbody>();
+		go.Enabled = true;
+
+		// It's still jammed in its hole. First it's pushed out of that, through anything, to whichever side has room -
+		// the far one if both do - and only then does it fall.
+		var clear = thickness + 6f;
+		var ahead = thickness * 0.5f + clear;
+		var side = TraceMap( middle, middle - normal * ahead ).Hit && !TraceMap( middle, middle + normal * ahead ).Hit ? 1f : -1f;
+		body.Gravity = false;
+		body.Velocity = normal * side * PushSpeed;
+		body.AngularVelocity = Vector3.Cross( Vector3.Up, normal ) * side * 0.6f + Vector3.Random * 0.3f;
+		_chunkFree.Add( Time.Now + clear / PushSpeed );
+
+		_chunks.Add( go );
+		_chunkDeath.Add( Time.Now + ChunkLife );
+		_chunkSpeed.Add( 0f );
+		_chunkSize.Add( size );
+		while ( _chunks.Count > MaxChunks ) RemoveChunk( 0 );
+	}
+
+	/// <summary>Collides with the map, but not with players or props.</summary>
+	const string ChunkTag = "ragdoll";
+	/// <summary>Collides with nothing.</summary>
+	const string LooseningTag = "noclip";
+
+	void RemoveChunk( int i )
+	{
+		if ( _chunks[i].IsValid() ) _chunks[i].Destroy();
+		_chunks.RemoveAt( i );
+		_chunkDeath.RemoveAt( i );
+		_chunkSpeed.RemoveAt( i );
+		_chunkSize.RemoveAt( i );
+		_chunkFree.RemoveAt( i );
+	}
+
+	void RemoveChunks()
+	{
+		while ( _chunks.Count > 0 ) RemoveChunk( 0 );
+	}
+
+	/// <summary>
+	/// Puff some dust where a chunk lands hard, and clear away old ones.
+	/// </summary>
+	void UpdateChunks()
+	{
+		for ( int i = _chunks.Count - 1; i >= 0; i-- )
+		{
+			if ( !_chunks[i].IsValid() || _chunkDeath[i] < Time.Now )
+			{
+				RemoveChunk( i );
+				continue;
+			}
+			var body = _chunks[i].GetComponent<Rigidbody>();
+			if ( _chunkFree[i] > 0f )
+			{
+				if ( Time.Now < _chunkFree[i] ) continue;
+				_chunkFree[i] = 0f;
+				_chunks[i].Tags.Remove( LooseningTag );
+				_chunks[i].Tags.Add( ChunkTag );
+				body.Gravity = true;
+				body.Velocity *= 0.4f;
+			}
+			var speed = body.Velocity.Length;
+			if ( _chunkSpeed[i] - speed > 120f ) SpawnDust( _chunks[i].WorldPosition, Vector3.Up, MathF.Min( _chunkSize[i] * 0.5f, 40f ) );
+			_chunkSpeed[i] = speed;
+		}
+	}
+
 	/// <summary>
 	/// A few puffs of the impact dust weapons make on concrete, around a blast.
 	/// </summary>
@@ -1794,12 +2499,45 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	const string DustPrefab = "prefabs/surface/default-bullet.prefab";
 	/// <summary>
 	/// MeshComponent builds its model and collision when it's enabled. Editing the mesh doesn't rebuild it at
-	/// runtime, so switch it off and on.
+	/// runtime, so switch it off and on. The new model takes a few frames to be drawn: meanwhile a stand-in shows
+	/// the old one, or everything behind the wall would flash by.
 	/// </summary>
-	static void Refresh( MeshComponent mc )
+	void Refresh( MeshComponent mc )
 	{
+		var at = _standInFor.IndexOf( mc );
+		if ( at >= 0 ) _standInFrames[at] = DestructionCompiledMap.FramesToDraw;
+		else if ( !_warming && mc.Enabled && mc.Model is not null )
+		{
+			var go = new GameObject( true, "destruction stand-in" );
+			go.Flags |= GameObjectFlags.NotSaved;
+			go.NetworkMode = NetworkMode.Never;
+			go.WorldTransform = mc.WorldTransform;
+			var renderer = go.AddComponent<ModelRenderer>();
+			renderer.Model = mc.Model;
+			renderer.Tint = mc.Color;
+			_standInFor.Add( mc );
+			_standIns.Add( go );
+			_standInFrames.Add( DestructionCompiledMap.FramesToDraw );
+		}
 		mc.Enabled = false;
 		mc.Enabled = true;
+	}
+
+	readonly List<MeshComponent> _standInFor = new();
+	readonly List<GameObject> _standIns = new();
+	readonly List<int> _standInFrames = new();
+
+	void UpdateStandIns()
+	{
+		for ( int i = _standIns.Count - 1; i >= 0; i-- )
+		{
+			_standInFrames[i]--;
+			if ( _standInFrames[i] > 0 && _standInFor[i].IsValid() ) continue;
+			if ( _standIns[i].IsValid() ) _standIns[i].Destroy();
+			_standIns.RemoveAt( i );
+			_standInFor.RemoveAt( i );
+			_standInFrames.RemoveAt( i );
+		}
 	}
 
 	void WakePhysics( Vector3 position, float radius )
