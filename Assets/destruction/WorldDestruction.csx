@@ -1647,10 +1647,10 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 				inAll += entry.Value;
 				if ( IsSoilMaterial( entry.Key ) ) inSoil += entry.Value;
 			}
-			if ( (shade.r == SoilShade.r && shade.g == SoilShade.g && shade.b == SoilShade.b) || (shade.r == Shades[1].r && shade.g == Shades[1].g && inSoil > inAll * 0.3f) )
+			if ( EarthMaterial() is not null && ((shade.r == SoilShade.r && shade.g == SoilShade.g && shade.b == SoilShade.b) || (shade.r == Shades[1].r && shade.g == Shades[1].g && inSoil > inAll * 0.3f)) )
 			{
 				_rimMaterial = EarthMaterial();
-				texture = new Vector2( 1f / 80f, 1f / 80f );
+				texture = new Vector2( EarthRepeats, EarthRepeats );
 				shade = SoilShade;
 			}
 			var lining = DestructionLining.Build( volume, _rimFace, _rim );
@@ -2370,7 +2370,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		if ( _chunkModel is null ) _chunkModel = Model.Load( "models/dev/box.vmdl" );
 		if ( _chunkModel is null || _chunkModel.IsError ) return;
-		if ( earth ) material = EarthMaterial();
+		if ( earth && EarthMaterial() is not null ) material = EarthMaterial();
 
 		for ( int i = 0; i < count; i++ )
 		{
@@ -2484,7 +2484,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	bool IsSoilMaterial( Material material )
 	{
 		if ( material is null ) return false;
-		if ( material == _earth ) return true;
+		if ( _earth is not null && material == _earth ) return true;
 		bool soil;
 		if ( _soilMaterials.TryGetValue( material, out soil ) ) return soil;
 		soil = IsSoilName( material.Name ) || IsSoilName( material.GetTexture( "g_tColor" )?.ResourcePath ?? "" );
@@ -2504,51 +2504,22 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	}
 
 	Material _earth;
+	bool _earthLoaded;
 	static readonly Color EarthTint = new Color( 0.9f, 0.86f, 0.8f );
+	/// <summary>How much of the earth's texture there is to a unit: it's a photograph of about a yard of ground.</summary>
+	const float EarthRepeats = 1f / 40f;
 
 	/// <summary>
-	/// What's under grass, sand and the like. The surface's own material would put grass on the inside of a crater,
-	/// and there's no telling which materials a map has, so this one is made here: brown, with darker and lighter
-	/// specks and clumps.
+	/// What's under grass, sand and the like: the surface's own material would put grass on the inside of a crater,
+	/// and there's no telling which materials a map has, so the addon brings its own. Null if that's missing: then
+	/// it's the surface's own after all.
 	/// </summary>
 	Material EarthMaterial()
 	{
-		if ( _earth is not null ) return _earth;
-
-		const int size = 64;
-		var rng = new Random( 4 );
-		// Clumps: a coarse grid of lighter and darker, blended between
-		var coarse = new float[9 * 9];
-		for ( int i = 0; i < coarse.Length; i++ ) coarse[i] = rng.NextSingle();
-		var data = new byte[size * size * 4];
-		for ( int y = 0; y < size; y++ )
-		{
-			for ( int x = 0; x < size; x++ )
-			{
-				var gx = x / 8f;
-				var gy = y / 8f;
-				var x0 = (int)gx;
-				var y0 = (int)gy;
-				var fx = gx - x0;
-				var fy = gy - y0;
-				// (It repeats, so the last column is the first again)
-				var x1 = (x0 + 1) % 8;
-				var y1 = (y0 + 1) % 8;
-				var clump = (coarse[y0 * 9 + x0] * (1f - fx) + coarse[y0 * 9 + x1] * fx) * (1f - fy) + (coarse[y1 * 9 + x0] * (1f - fx) + coarse[y1 * 9 + x1] * fx) * fy;
-				var speck = rng.NextSingle();
-				var light = 0.62f + clump * 0.4f + (speck - 0.5f) * 0.3f;
-				// The odd pale stone
-				if ( speck > 0.985f ) light = 1.35f;
-				var at = (y * size + x) * 4;
-				data[at] = (byte)(118f * light).Clamp( 0f, 255f );
-				data[at + 1] = (byte)(84f * light).Clamp( 0f, 255f );
-				data[at + 2] = (byte)(56f * light).Clamp( 0f, 255f );
-				data[at + 3] = 255;
-			}
-		}
-		_earth = Material.Load( "materials/default.vmat" ).CreateCopy( "destruction earth" );
-		_earth.Set( "g_tColor", Texture.Create( size, size ).WithData( data ).Finish() );
-		DestructionCompiledMap.Matte( _earth );
+		if ( _earthLoaded ) return _earth;
+		_earthLoaded = true;
+		var earth = Material.Load( "destruction/materials/earth.vmat" );
+		if ( earth is not null && !earth.IsError ) _earth = earth;
 		return _earth;
 	}
 

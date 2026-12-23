@@ -1,0 +1,9 @@
+"Layer0"
+{
+	"shader"		"shaders/complex.shader"
+	"TextureColor"		"destruction/materials/earth_albedo.png"
+	"TextureNormal"		"destruction/materials/earth_normal.png"
+	"TextureRoughness"		"destruction/materials/earth_roughness.png"
+	"g_flMetalness"		"0.000000"
+	"g_bFogEnabled"		"1"
+}
