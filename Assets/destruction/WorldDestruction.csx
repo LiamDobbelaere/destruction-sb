@@ -54,6 +54,20 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// </summary>
 	static readonly List<GameObjectSystem> _systems = new();
 
+	/// <summary>For tests: does the map draw a face here, facing this way?</summary>
+	public static bool IsDrawnAt( Vector3 point, Vector3 facing )
+	{
+		var system = GetCurrent();
+		return system is null || system._compiled is null || system._compiled.IsDrawn( point, facing );
+	}
+
+	/// <summary>For tests: how thick the map reads at a point on it. <see cref="Solid"/> when it can't be gone through.</summary>
+	public static float ThicknessAt( Vector3 point, Vector3 normal )
+	{
+		var system = GetCurrent();
+		return system is null ? 0f : system.MeasureThickness( point, normal );
+	}
+
 	public static WorldDestruction GetCurrent()
 	{
 		var active = Game.ActiveScene;
@@ -284,8 +298,37 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			var size = MathF.Sqrt( MathF.Max( radius * radius - distances[i] * distances[i], 0f ) );
 			if ( size < MathF.Max( MinRadius, radius * 0.4f ) - 0.01f ) continue;
 
+			// On the edge of a hole that goes through something? Then it makes that hole wider, the way the hole
+			// went - not a new one into the edge, the way the edge faces.
+			var wider = kinds[i] == KindDeeper ? ThroughHoleAt( points[i], normals[i] ) : -1;
+			if ( wider >= 0 )
+			{
+				var way = _throughNormal[wider];
+				var thick = _throughThick[wider];
+				var under = DestructionMath.Dot( _throughAt[wider] - points[i], way );
+				var behind = DestructionMath.Dot( position - _throughAt[wider], way ) < -thick * 0.5f;
+				var on = behind ? points[i] + way * (under - thick) : points[i] + way * under;
+				var facing = behind ? -way : way;
+
+				// (As thick as it is here, if that can be told: the face it's measured from may be gone)
+				var here = MeasureThickness( on, facing );
+				if ( here <= size * 1.1f ) thick = here;
+
+				// (Unless that side of it is being blasted anyway)
+				var done = false;
+				for ( int k = 0; k < points.Count; k++ )
+					if ( k != i && kinds[k] != KindDeeper && DestructionMath.Dot( normals[k], facing ) > 0.6f ) done = true;
+				if ( done ) continue;
+
+				RememberThrough( on, facing, thick, size );
+				Send( KindBlast, _nextId++, DestructionMath.V4( on, size ), DestructionMath.V4( facing, -thick ), Game.Random.Int( 1, 2147483646 ), "" );
+				sent.Add( DestructionMath.V4( on, size ) );
+				continue;
+			}
+
 			var thickness = MeasureThickness( points[i], normals[i] );
 			var depth = thickness <= size * 1.1f ? -thickness : size * (kinds[i] == KindSoil ? 0.45f : 0.6f);
+			if ( depth < 0f ) RememberThrough( points[i], normals[i], thickness, size );
 			Send( kinds[i], _nextId++, DestructionMath.V4( points[i], size ), DestructionMath.V4( normals[i], depth ), Game.Random.Int( 1, 2147483646 ), "" );
 			sent.Add( DestructionMath.V4( points[i], size ) );
 		}
@@ -298,6 +341,47 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		var reach = 0f;
 		foreach ( var hole in sent ) reach = MathF.Max( reach, (new Vector3( hole.x, hole.y, hole.z ) - middle).Length + hole.w );
 		CheckLoose( middle, reach );
+	}
+
+	// Host: the holes that went through something - where, which way, through how much and how wide - so a blast on
+	// the edge of one can tell it's that. The edge of a hole faces along the wall, and looks solid that way for as
+	// far as the wall goes: a blast there dug into the wall sideways, as wide as ever, and lined what it dug - a box
+	// of the wall's inside standing out of both sides of it, that grew with every hit.
+	readonly List<Vector3> _throughAt = new();
+	readonly List<Vector3> _throughNormal = new();
+	readonly List<float> _throughThick = new();
+	readonly List<float> _throughRadius = new();
+	const int MostThroughHoles = 128;
+
+	void RememberThrough( Vector3 position, Vector3 normal, float thickness, float radius )
+	{
+		if ( _throughAt.Count >= MostThroughHoles )
+		{
+			_throughAt.RemoveAt( 0 ); _throughNormal.RemoveAt( 0 ); _throughThick.RemoveAt( 0 ); _throughRadius.RemoveAt( 0 );
+		}
+		_throughAt.Add( position );
+		_throughNormal.Add( normal );
+		_throughThick.Add( thickness );
+		_throughRadius.Add( radius );
+	}
+
+	/// <summary>
+	/// Host: which hole through something is this the edge of? -1 if none: not inside what one went through, or not
+	/// facing across it.
+	/// </summary>
+	int ThroughHoleAt( Vector3 position, Vector3 normal )
+	{
+		for ( int i = _throughAt.Count - 1; i >= 0; i-- )
+		{
+			var way = _throughNormal[i];
+			if ( MathF.Abs( DestructionMath.Dot( normal, way ) ) > 0.9f ) continue;
+			var from = position - _throughAt[i];
+			var under = -DestructionMath.Dot( from, way );
+			if ( under < -2f || under > _throughThick[i] + 2f ) continue;
+			if ( (from + way * under).Length > _throughRadius[i] * 1.6f + 16f ) continue;
+			return i;
+		}
+		return -1;
 	}
 
 	/// <summary>(A method that traces can't be compiled, so every trace of the map goes through this one.)</summary>
@@ -321,8 +405,17 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 	void Global.IExplosionEvents.OnExploded( ExplosionEvent e, GameObject explosion )
 	{
+		// Some explosions are reported two or four times over. Once is enough: each one digs.
+		if ( Time.Now - _explodedAt < 0.25f && (e.Position - _exploded).Length < 4f && e.Radius == _explodedRadius ) return;
+		_explodedAt = Time.Now;
+		_exploded = e.Position;
+		_explodedRadius = e.Radius;
 		RequestBlast( e.Position, e.Radius * ExplosionRadiusScale );
 	}
+
+	Vector3 _exploded;
+	float _explodedAt;
+	float _explodedRadius;
 
 	/// <summary>
 	/// The map was cleaned up. Runs on every machine.
@@ -588,6 +681,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		_wide = false;
 		_fine = true;
 		_holePosition.Clear(); _holeNormal.Clear(); _holeRadius.Clear(); _holeDepth.Clear(); _holeThickness.Clear(); _holeSeed.Clear();
+		_throughAt.Clear(); _throughNormal.Clear(); _throughThick.Clear(); _throughRadius.Clear();
 	}
 
 	readonly List<Vector3> _playerPositions = new();
@@ -909,7 +1003,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		WakePhysics( _blastPosition, _blastRadius * 2f );
 		var radius = _blastRadius;
 		SpawnDebris( _blastPosition + _blastNormal * radius * 0.3f, _blastNormal, _blastMaterial, (int)MathX.Remap( radius, 8f, 64f, 5f, 18f ), MathX.Remap( radius, 8f, 64f, 2f, 5.5f ), MathX.Remap( radius, 8f, 64f, 150f, 420f ), _blastSoil );
-		Log.Info( $"WorldDestruction: blast {_blastId} at {_blastPosition} r={radius:0}: cut {touched} meshes, lining {_blastFaces} faces" );
+		Log.Info( $"WorldDestruction: blast {_blastId} at {_blastPosition} r={radius:0} {(_blastDepth < 0f ? $"through {-_blastDepth:0}" : $"{_blastDepth:0} deep")}, facing {_blastNormal}: cut {touched} meshes, lining {_blastFaces} faces" );
 	}
 
 	/// <summary>The meshes that have been cut, but not rebuilt yet.</summary>
@@ -2560,6 +2654,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		_looseAfter = Time.Now + 0.6f;
 		var id = _nextId++;
+		RememberThrough( middle, normal, thickness, radius );
 		Send( KindBreach, id, DestructionMath.V4( middle, radius ), DestructionMath.V4( normal, -thickness ), Game.Random.Int( 1, 2147483646 ), floor );
 		Carry( go, velocity * (1f - (0.12f + thickness / 200f).Clamp( 0.12f, 0.5f )), id, middle );
 		CheckLoose( middle, radius );
@@ -3105,7 +3200,11 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 				if ( cell < 0 )
 				{
 					// (Not with the smallest cells: a face can be small enough to slip between their rows)
-					if ( !_fine && _edgeAt <= _edgeFace.Count && _grid.At( edge ) >= 0 && _grid.Near( edge, true ) < 0 ) _crumbs.Add( _edgeAt - 1 );
+					// Only a small one, with nothing big beside it. The inside of a hole often has nothing solid behind
+					// it that this can find - a pit that's deeper than what it's in, a hole through something thinner
+					// than the cells - and taking a big piece of that out leaves a hole to look through the world by.
+					if ( !_fine && _edgeAt <= _edgeFace.Count && _grid.At( edge ) >= 0 && _grid.Near( edge, true ) < 0
+						&& MayBeCrumb( _lookMeshes[_edgeMesh[_edgeAt - 1]], _edgeFace[_edgeAt - 1] ) ) _crumbs.Add( _edgeAt - 1 );
 					continue;
 				}
 				// Been there, and started close by. (From further away it may only have come through a neck.)
@@ -3217,9 +3316,9 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		foreach ( var go in Scene.FindInPhysics( new Sphere( middle, reach ) ) )
 		{
 			var mc = go.GetComponent<MeshComponent>();
-			if ( IsMapMesh( mc ) ) AddFree( lines, MeshKey( mc ), mc.Mesh, mc.WorldTransform, middle, reach );
+			if ( IsMapMesh( mc ) ) AddFree( lines, MeshKey( mc ), mc.Mesh, mc.WorldTransform, middle, reach, lowest, highest );
 		}
-		for ( int i = 0; i < _wholeMeshes.Count; i++ ) AddFree( lines, _wholeKeys[i], _wholeMeshes[i], Transform.Zero, middle, reach );
+		for ( int i = 0; i < _wholeMeshes.Count; i++ ) AddFree( lines, _wholeKeys[i], _wholeMeshes[i], Transform.Zero, middle, reach, lowest, highest );
 
 		// What a laser cut out fits its hole exactly, and would only sit there. So it's pushed out: down if the beam was
 		// steep, and otherwise away. Not if it's big: that slides or topples by itself.
@@ -3248,13 +3347,25 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		return $"{index},{Written( middle.x )},{Written( middle.y )},{Written( middle.z )}";
 	}
 
-	void AddFree( List<string> lines, string key, PolygonMesh mesh, Transform tx, Vector3 middle, float reach )
+	void AddFree( List<string> lines, string key, PolygonMesh mesh, Transform tx, Vector3 middle, float reach, Vector3 lowest, Vector3 highest )
 	{
 		var faces = new List<int>();
 		var numbers = new List<string>();
 		_index.Near( mesh, tx, middle, reach, faces );
+		// (Its faces are the ones in the cells it's made of - all of each face, not only its middle. A big face
+		// with its middle next to a loose crumb isn't part of the crumb.)
+		var fits = _grid.Cell * 1.75f;
 		foreach ( var f in faces )
-			if ( _grid.What( _grid.Near( _index.Middle( mesh, f ) ) ) == _grid.Id ) numbers.Add( Named( mesh, f ) );
+		{
+			if ( _grid.What( _grid.Near( _index.Middle( mesh, f ) ) ) != _grid.Id ) continue;
+			var inside = true;
+			foreach ( var corner in mesh.GetFaceVertices( mesh.FaceHandleFromIndex( f ) ) )
+			{
+				var p = mesh.GetVertexPosition( corner );
+				if ( p.x < lowest.x - fits || p.y < lowest.y - fits || p.z < lowest.z - fits || p.x > highest.x + fits || p.y > highest.y + fits || p.z > highest.z + fits ) { inside = false; break; }
+			}
+			if ( inside ) numbers.Add( Named( mesh, f ) );
+		}
 		if ( numbers.Count > 0 ) lines.Add( $"{key}\t{string.Join( ",", numbers )}" );
 	}
 
