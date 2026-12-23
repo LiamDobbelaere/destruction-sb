@@ -15,9 +15,12 @@
 // Props are in the render models too, but their collision isn't in the world's mesh. That's what tells them apart,
 // and they're left alone.
 //
-// Every machine makes its own pieces when a hole is applied, from the same map, so they match. They aren't
-// networked. They're known by name - the model and fragment they came from - because objects made on each machine
-// have different ids.
+// Making a piece takes a while in script, so it's done ahead: pieces for the map around the players are built a
+// little every frame, without showing them. A hole then only has to swap the ones it reaches for their originals,
+// all in one go.
+//
+// Every machine makes its own pieces, from the same map, so they match. They aren't networked. They're known by
+// name - the model and fragment they came from - because objects made on each machine have different ids.
 //
 
 public sealed class DestructionCompiledMap
@@ -30,7 +33,9 @@ public sealed class DestructionCompiledMap
 	public const string PieceName = "destruction piece ";
 
 	readonly Scene _scene;
-	bool _ready;
+	readonly DestructionFaceIndex _index;
+	bool _listed;
+	bool _read;
 
 	// The map's fragments, as parallel lists
 	readonly List<AggregateRenderer> _renderers = new();
@@ -38,31 +43,55 @@ public sealed class DestructionCompiledMap
 	readonly List<BBox> _bounds = new();
 	readonly List<string> _names = new();
 	readonly List<GameObject> _pieces = new();
-	// 0 not looked at yet, 1 a piece of its own now, 2 not part of the world's collision (a prop)
+	readonly List<PolygonMesh> _meshes = new();
+	readonly List<List<int>> _found = new();
 	readonly List<int> _state = new();
+	const int New = 0;
+	/// <summary>A piece of its own, in place of the original.</summary>
+	const int Shown = 1;
+	/// <summary>Not part of the world's collision: a prop.</summary>
+	const int NotWorld = 2;
+	/// <summary>Its mesh is built, but the original is still there.</summary>
+	const int Built = 3;
 
 	// The world's collision: its shape and triangles, and where each triangle is by a key made of its corners
 	readonly List<PhysicsShape> _shapes = new();
 	readonly List<List<Vector3>> _corners = new();
 	readonly List<List<int>> _indices = new();
 	readonly List<List<int>> _original = new();
-	readonly Dictionary<long, int> _triangles = new();
+	readonly List<uint[]> _unread = new();
+	readonly Dictionary<Vector3, long> _triangles = new();
+	readonly HashSet<int> _changedShapes = new();
 
 	// The world's solid blocks, if it has any: the shape (null once it's been taken out), its bounds, its
-	// corners three to a triangle, and the planes around it, worked out when first needed
+	// corners three to a triangle, and once first needed the planes around it and the fragments on it
 	readonly List<PhysicsShape> _blocks = new();
 	readonly List<bool> _blockGone = new();
 	readonly List<BBox> _blockBounds = new();
 	readonly List<Vector3[]> _blockTriangles = new();
 	readonly List<Vector4[]> _blockPlanes = new();
+	readonly List<List<int>> _blockFragments = new();
 	const string BlockName = "block ";
+
+	// Fragments and blocks by the grid cells they're in. Ones covering a lot of cells are in a list of their own.
+	const float GridCell = 512f;
+	readonly Dictionary<long, List<int>> _fragmentCells = new();
+	readonly List<int> _wideFragments = new();
+	readonly Dictionary<long, List<int>> _blockCells = new();
+	readonly List<int> _wideBlocks = new();
 
 	// The middle of each triangle of a fragment, worked out when first needed
 	readonly List<Vector3[]> _middles = new();
 
-	public DestructionCompiledMap( Scene scene )
+	/// <summary>
+	/// Goes up when objects impact effects can be parented to come or go.
+	/// </summary>
+	public int Version;
+
+	public DestructionCompiledMap( Scene scene, DestructionFaceIndex index )
 	{
 		_scene = scene;
+		_index = index;
 	}
 
 	/// <summary>
@@ -72,9 +101,23 @@ public sealed class DestructionCompiledMap
 	{
 		get
 		{
-			Read();
+			List();
 			return _fragments.Count;
 		}
+	}
+
+	/// <summary>
+	/// Has the map this was made from been taken away, for another one?
+	/// </summary>
+	public bool IsGone => _listed && !_renderers[0].IsValid();
+
+	/// <summary>
+	/// Take away the pieces of a map that's gone. They're not part of it, so they'd stay behind.
+	/// </summary>
+	public void Remove()
+	{
+		foreach ( var piece in _pieces )
+			if ( piece.IsValid() ) piece.Destroy();
 	}
 
 	/// <summary>
@@ -98,15 +141,18 @@ public sealed class DestructionCompiledMap
 	}
 
 	/// <summary>
-	/// List the map's fragments and collision triangles, once the map has loaded.
+	/// List the map's fragments, once the map has loaded.
 	/// </summary>
-	void Read()
+	void List()
 	{
-		if ( _ready ) return;
+		if ( _listed ) return;
+		foreach ( var map in _scene.GetAllComponents<MapInstance>() )
+			if ( !map.IsLoaded ) return;
 
 		// May have been here before the map finished loading
-		_shapes.Clear(); _corners.Clear(); _indices.Clear(); _original.Clear(); _triangles.Clear();
-		_blocks.Clear(); _blockGone.Clear(); _blockBounds.Clear(); _blockTriangles.Clear(); _blockPlanes.Clear();
+		_shapes.Clear(); _corners.Clear(); _indices.Clear(); _original.Clear(); _unread.Clear();
+		_blocks.Clear(); _blockGone.Clear(); _blockBounds.Clear(); _blockTriangles.Clear(); _blockPlanes.Clear(); _blockFragments.Clear();
+		_blockCells.Clear(); _wideBlocks.Clear(); _nearBlocks = null;
 
 		foreach ( var go in CollisionObjects() )
 		{
@@ -123,26 +169,22 @@ public sealed class DestructionCompiledMap
 				{
 					var triangles = new Vector3[indices.Length];
 					for ( int k = 0; k < triangles.Length; k++ ) triangles[k] = corners[(int)indices[k]];
+					var bounds = BBox.FromPoints( corners );
+					File( _blockCells, _wideBlocks, _blocks.Count, bounds );
 					_blocks.Add( shape );
 					_blockGone.Add( false );
-					_blockBounds.Add( BBox.FromPoints( corners ) );
+					_blockBounds.Add( bounds );
 					_blockTriangles.Add( triangles );
 					_blockPlanes.Add( null );
+					_blockFragments.Add( null );
 					continue;
 				}
 
-				var slot = _shapes.Count;
-				var list = new List<int>();
-				foreach ( var i in indices ) list.Add( (int)i );
-				for ( int k = 0; k + 2 < list.Count; k += 3 )
-				{
-					var key = TriangleKey( corners[list[k]], corners[list[k + 1]], corners[list[k + 2]] );
-					_triangles[key] = slot * 10000000 + k;
-				}
 				_shapes.Add( shape );
 				_corners.Add( new List<Vector3>( corners ) );
-				_indices.Add( list );
-				_original.Add( new List<int>( list ) );
+				_unread.Add( indices );
+				_indices.Add( new List<int>() );
+				_original.Add( null );
 			}
 		}
 		if ( _shapes.Count == 0 && _blocks.Count == 0 ) return;
@@ -155,52 +197,203 @@ public sealed class DestructionCompiledMap
 			var fragments = renderer.Serialize()["Fragments"].AsArray();
 			for ( int i = 0; i < fragments.Count; i++ )
 			{
-				var bounds = fragments[i]["Bounds"];
+				var saved = fragments[i]["Bounds"];
+				var bounds = new BBox( Vector3.Parse( saved["Mins"].ToString() ), Vector3.Parse( saved["Maxs"].ToString() ) );
+				File( _fragmentCells, _wideFragments, _fragments.Count, bounds );
 				_renderers.Add( renderer );
 				_fragments.Add( i );
-				_bounds.Add( new BBox( Vector3.Parse( bounds["Mins"].ToString() ), Vector3.Parse( bounds["Maxs"].ToString() ) ) );
+				_bounds.Add( bounds );
 				_names.Add( $"{PieceName}{model.Name} {i}" );
 				_pieces.Add( null );
-				_state.Add( 0 );
+				_meshes.Add( null );
+				_found.Add( null );
+				_state.Add( New );
 				_middles.Add( null );
 			}
 		}
-		_ready = _fragments.Count > 0;
+		_listed = _fragments.Count > 0;
+	}
+
+	int _readShape;
+	int _readTriangle;
+
+	/// <summary>
+	/// Go through the triangles of the world's collision, so a fragment's can be found in it. True once that's
+	/// done. There can be a lot, so it stops when the time's up and carries on next time.
+	/// </summary>
+	bool Read( RealTimeSince timer, float budgetMs )
+	{
+		List();
+		if ( !_listed ) return false;
+		while ( !_read )
+		{
+			if ( _readShape >= _shapes.Count )
+			{
+				_read = true;
+				_unread.Clear();
+				break;
+			}
+
+			var corners = _corners[_readShape];
+			var unread = _unread[_readShape];
+			var list = _indices[_readShape];
+			var shape = _readShape * 100000000L;
+			for ( int k = _readTriangle; k + 2 < unread.Length; k += 3 )
+			{
+				if ( k % 192 == 0 && k != _readTriangle && timer * 1000f > budgetMs )
+				{
+					_readTriangle = k;
+					return false;
+				}
+				var a = (int)unread[k];
+				var b = (int)unread[k + 1];
+				var c = (int)unread[k + 2];
+				list.Add( a );
+				list.Add( b );
+				list.Add( c );
+				_triangles[TriangleKey( corners[a], corners[b], corners[c] )] = shape + k;
+			}
+			_original[_readShape] = new List<int>( list );
+			_readShape++;
+			_readTriangle = 0;
+		}
+		return true;
+	}
+
+	static void File( Dictionary<long, List<int>> cells, List<int> wide, int item, BBox box )
+	{
+		var x0 = Cell( box.Mins.x ); var y0 = Cell( box.Mins.y ); var z0 = Cell( box.Mins.z );
+		var x1 = Cell( box.Maxs.x ); var y1 = Cell( box.Maxs.y ); var z1 = Cell( box.Maxs.z );
+		if ( (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 64 )
+		{
+			wide.Add( item );
+			return;
+		}
+		for ( int x = x0; x <= x1; x++ )
+			for ( int y = y0; y <= y1; y++ )
+				for ( int z = z0; z <= z1; z++ )
+				{
+					var key = DestructionFaceIndex.CellKey( x, y, z );
+					if ( !cells.ContainsKey( key ) ) cells[key] = new List<int>();
+					cells[key].Add( item );
+				}
+	}
+
+	static int Cell( float at ) => (int)MathF.Floor( at / GridCell );
+
+	/// <summary>
+	/// The fragments or blocks whose bounds overlap this box, in order.
+	/// </summary>
+	static List<int> Overlapping( Dictionary<long, List<int>> cells, List<int> wide, List<BBox> bounds, BBox box )
+	{
+		var result = new List<int>();
+		foreach ( var i in wide )
+			if ( bounds[i].Overlaps( box ) ) result.Add( i );
+
+		var x1 = Cell( box.Maxs.x ); var y1 = Cell( box.Maxs.y ); var z1 = Cell( box.Maxs.z );
+		for ( int x = Cell( box.Mins.x ); x <= x1; x++ )
+			for ( int y = Cell( box.Mins.y ); y <= y1; y++ )
+				for ( int z = Cell( box.Mins.z ); z <= z1; z++ )
+				{
+					var key = DestructionFaceIndex.CellKey( x, y, z );
+					if ( !cells.ContainsKey( key ) ) continue;
+					foreach ( var i in cells[key] )
+						if ( bounds[i].Overlaps( box ) && !result.Contains( i ) ) result.Add( i );
+				}
+		result.Sort();
+		return result;
+	}
+
+	static BBox Around( Vector3 centre, float reach ) => new BBox( centre - new Vector3( reach, reach, reach ), centre + new Vector3( reach, reach, reach ) );
+
+	/// <summary>
+	/// Swap every piece of the map that reaches into this sphere for an editable one. Usually they've been built
+	/// already. If not and the time's up before they are, false: nothing has changed yet, call it again next frame.
+	/// </summary>
+	public bool Prepare( Vector3 centre, float reach, float budgetMs )
+	{
+		if ( Count == 0 ) return true;
+		RealTimeSince timer = 0;
+		if ( !Read( timer, budgetMs ) ) return false;
+
+		var box = Around( centre, reach );
+		var blocks = new List<int>();
+		var wanted = Overlapping( _fragmentCells, _wideFragments, _bounds, box );
+		foreach ( var b in Overlapping( _blockCells, _wideBlocks, _blockBounds, box ) )
+		{
+			if ( _blockGone[b] ) continue;
+			blocks.Add( b );
+			foreach ( var i in OnBlock( b ) ) wanted.Add( i );
+		}
+
+		foreach ( var i in wanted )
+			if ( !Build( i, timer, budgetMs ) ) return false;
+		Swap( wanted, blocks );
+		return true;
 	}
 
 	/// <summary>
-	/// Make every piece of the map that reaches into this sphere editable. True if any weren't yet. With a
-	/// budget, it stops when that's spent - call it again until it returns false.
+	/// Build a bit more of the map around these points, for as long as the budget allows. Nearest first, a ring of
+	/// grid cells at a time.
 	/// </summary>
-	public bool Prepare( Vector3 centre, float reach, float budgetMs = 0f )
+	public void Work( List<Vector3> around, float budgetMs )
 	{
-		Read();
+		if ( Count == 0 || around.Count == 0 ) return;
 		RealTimeSince timer = 0;
-		var box = new BBox( centre - new Vector3( reach, reach, reach ), centre + new Vector3( reach, reach, reach ) );
+		if ( !Read( timer, budgetMs ) ) return;
 
-		var blocks = new List<int>();
-		for ( int b = 0; b < _blocks.Count; b++ )
-			if ( !_blockGone[b] && _blockBounds[b].Overlaps( box ) ) blocks.Add( b );
-
-		var changed = false;
-		for ( int i = 0; i < _bounds.Count; i++ )
+		// Players moved to another cell: start again from there
+		var where = 0L;
+		foreach ( var p in around ) where += DestructionFaceIndex.CellKey( Cell( p.x ), Cell( p.y ), Cell( p.z ) );
+		if ( where != _workWhere )
 		{
-			if ( _state[i] != 0 || (!_bounds[i].Overlaps( box ) && !IsOnBlock( i, blocks )) ) continue;
-			changed |= Convert( i );
-			// The blocks wait until all their pieces are there
-			if ( changed && budgetMs > 0f && timer * 1000f > budgetMs )
-			{
-				_collisionChanged = true;
-				return true;
-			}
+			_workWhere = where;
+			_workRing = 0;
+			_work.Clear();
 		}
 
-		foreach ( var b in blocks ) RemoveBlock( b );
-		if ( changed || _collisionChanged ) UpdateCollision();
-		return changed || blocks.Count > 0;
+		while ( timer * 1000f < budgetMs )
+		{
+			if ( _work.Count == 0 )
+			{
+				if ( _workRing > WorkRings ) return;
+				foreach ( var p in around )
+				{
+					var box = Around( p, _workRing * GridCell * 0.5f + 64f );
+					foreach ( var i in Overlapping( _fragmentCells, _wideFragments, _bounds, box ) )
+						if ( _state[i] == New ) _work.Add( i );
+					foreach ( var b in Overlapping( _blockCells, _wideBlocks, _blockBounds, box ) )
+						if ( _blockFragments[b] is null ) _work.Add( -1 - b );
+				}
+				_workRing++;
+				continue;
+			}
+
+			var next = _work[_work.Count - 1];
+			if ( next < 0 )
+			{
+				foreach ( var i in OnBlock( -1 - next ) )
+					if ( _state[i] == New ) _work.Insert( 0, i );
+				_work.Remove( next );
+				continue;
+			}
+			if ( !Build( next, timer, budgetMs ) ) return;
+			_work.RemoveAt( _work.Count - 1 );
+		}
 	}
 
-	bool _collisionChanged;
+	/// <summary>
+	/// How far ahead to build, in half grid cells.
+	/// </summary>
+	const int WorkRings = 12;
+	readonly List<int> _work = new();
+	long _workWhere;
+	int _workRing;
+
+	/// <summary>
+	/// Is everything around the players built?
+	/// </summary>
+	public bool IsWorkDone => _workRing > WorkRings && _work.Count == 0;
 
 	void RemoveBlock( int b )
 	{
@@ -211,18 +404,25 @@ public sealed class DestructionCompiledMap
 	}
 
 	/// <summary>
-	/// Does this fragment have a triangle on one of these blocks?
+	/// The fragments with a triangle on this block.
 	/// </summary>
-	bool IsOnBlock( int i, List<int> blocks )
+	List<int> OnBlock( int b )
 	{
-		foreach ( var b in blocks )
+		if ( _blockFragments[b] is not null ) return _blockFragments[b];
+
+		var box = _blockBounds[b].Grow( 1f );
+		var result = new List<int>();
+		foreach ( var i in Overlapping( _fragmentCells, _wideFragments, _bounds, box ) )
 		{
-			var box = _blockBounds[b].Grow( 1f );
-			if ( !_bounds[i].Overlaps( box ) ) continue;
 			foreach ( var middle in Middles( i ) )
-				if ( box.Contains( middle ) ) return true;
+			{
+				if ( !box.Contains( middle ) ) continue;
+				result.Add( i );
+				break;
+			}
 		}
-		return false;
+		_blockFragments[b] = result;
+		return result;
 	}
 
 	Vector3[] Middles( int i )
@@ -245,29 +445,19 @@ public sealed class DestructionCompiledMap
 	}
 
 	/// <summary>
-	/// Does the map say what's solid, with blocks?
-	/// </summary>
-	public bool HasBlocks => _blocks.Count > 0;
-
-	/// <summary>
-	/// Say where <see cref="IsInBlock"/> is going to be asked about, so it only looks at the blocks there.
-	/// </summary>
-	public void LookAround( Vector3 centre, float reach )
-	{
-		_near.Clear();
-		var box = new BBox( centre - new Vector3( reach, reach, reach ), centre + new Vector3( reach, reach, reach ) );
-		for ( int b = 0; b < _blockBounds.Count; b++ )
-			if ( _blockBounds[b].Overlaps( box ) ) _near.Add( b );
-	}
-
-	readonly List<int> _near = new();
-
-	/// <summary>
 	/// Was this point inside a solid block, before anything was cut?
 	/// </summary>
 	public bool IsInBlock( Vector3 point )
 	{
-		foreach ( var b in _near )
+		if ( _blocks.Count == 0 ) return false;
+
+		// Asked a lot around one hole, so keep the blocks there at hand
+		if ( _nearBlocks is null || !_nearBox.Contains( point ) )
+		{
+			_nearBox = Around( point, 96f );
+			_nearBlocks = Overlapping( _blockCells, _wideBlocks, _blockBounds, _nearBox );
+		}
+		foreach ( var b in _nearBlocks )
 		{
 			if ( !_blockBounds[b].Contains( point ) ) continue;
 			var inside = true;
@@ -277,6 +467,9 @@ public sealed class DestructionCompiledMap
 		}
 		return false;
 	}
+
+	List<int> _nearBlocks;
+	BBox _nearBox;
 
 	Vector4[] Planes( int b )
 	{
@@ -300,18 +493,44 @@ public sealed class DestructionCompiledMap
 	}
 
 	/// <summary>
+	/// Is there a face the map draws at this point, facing roughly this way? Blocks have sides nobody was meant to
+	/// see too, with nothing past them.
+	/// </summary>
+	public bool IsDrawn( Vector3 point, Vector3 facing )
+	{
+		RealTimeSince timer = 0;
+		if ( Count == 0 || !Read( timer, float.MaxValue ) ) return true;
+
+		var faces = new List<int>();
+		foreach ( var i in Overlapping( _fragmentCells, _wideFragments, _bounds, Around( point, 1f ) ) )
+		{
+			if ( _state[i] == Shown || !Build( i, timer, float.MaxValue ) || _state[i] != Built ) continue;
+			var mesh = _meshes[i];
+			faces.Clear();
+			_index.Near( mesh, Transform.Zero, point, 1f, faces );
+			foreach ( var index in faces )
+			{
+				var corners = mesh.GetFaceVertices( mesh.FaceHandleFromIndex( index ) );
+				var a = mesh.GetVertexPosition( corners[0] );
+				var b = mesh.GetVertexPosition( corners[1] );
+				var c = mesh.GetVertexPosition( corners[2] );
+				var n = Vector3.Cross( b - a, c - a ).Normal;
+				if ( Vector3.Dot( n, facing ) < 0.3f || MathF.Abs( Vector3.Dot( point - a, n ) ) > 1f ) continue;
+				if ( Vector3.Dot( Vector3.Cross( b - a, point - a ), n ) >= -0.1f && Vector3.Dot( Vector3.Cross( c - b, point - b ), n ) >= -0.1f && Vector3.Dot( Vector3.Cross( a - c, point - c ), n ) >= -0.1f ) return true;
+			}
+		}
+		return false;
+	}
+
+	/// <summary>
 	/// The piece with this name, made editable if it wasn't yet - or null.
 	/// </summary>
 	public MeshComponent Piece( string name )
 	{
-		Read();
-		for ( int i = 0; i < _names.Count; i++ )
-		{
-			if ( _names[i] != name ) continue;
-			if ( _state[i] == 0 && Convert( i ) ) UpdateCollision();
-			return _pieces[i].IsValid() ? _pieces[i].GetComponent<MeshComponent>() : null;
-		}
-		return null;
+		var i = Count == 0 ? -1 : _names.IndexOf( name );
+		if ( i < 0 ) return null;
+		if ( _state[i] != Shown ) MakePieces( name );
+		return _pieces[i].IsValid() ? _pieces[i].GetComponent<MeshComponent>() : null;
 	}
 
 	/// <summary>
@@ -321,7 +540,7 @@ public sealed class DestructionCompiledMap
 	{
 		var names = new List<string>();
 		for ( int i = 0; i < _names.Count; i++ )
-			if ( _state[i] == 1 ) names.Add( _names[i] );
+			if ( _state[i] == Shown ) names.Add( _names[i] );
 		for ( int b = 0; b < _blockGone.Count; b++ )
 			if ( _blockGone[b] ) names.Add( $"{BlockName}{b}" );
 		return string.Join( "\n", names );
@@ -332,14 +551,17 @@ public sealed class DestructionCompiledMap
 	/// </summary>
 	public void MakePieces( string names )
 	{
-		Read();
+		RealTimeSince timer = 0;
+		if ( Count == 0 || !Read( timer, float.MaxValue ) ) return;
+
 		var wanted = new HashSet<string>( names.Split( '\n' ) );
-		var changed = false;
+		var pieces = new List<int>();
+		var blocks = new List<int>();
 		for ( int i = 0; i < _names.Count; i++ )
-			if ( _state[i] == 0 && wanted.Contains( _names[i] ) ) changed |= Convert( i );
+			if ( wanted.Contains( _names[i] ) && Build( i, timer, float.MaxValue ) ) pieces.Add( i );
 		for ( int b = 0; b < _blocks.Count; b++ )
-			if ( wanted.Contains( $"{BlockName}{b}" ) ) RemoveBlock( b );
-		if ( changed ) UpdateCollision();
+			if ( wanted.Contains( $"{BlockName}{b}" ) ) blocks.Add( b );
+		Swap( pieces, blocks );
 	}
 
 	/// <summary>
@@ -347,21 +569,34 @@ public sealed class DestructionCompiledMap
 	/// </summary>
 	public void Restore()
 	{
-		var changed = false;
+		var changed = new List<int>();
 		for ( int i = 0; i < _state.Count; i++ )
 		{
-			if ( _state[i] != 1 ) continue;
-			if ( _pieces[i].IsValid() ) _pieces[i].Destroy();
+			if ( _state[i] != Shown ) continue;
+			// It's been cut, so it has to be built again
+			_index.Forget( _meshes[i] );
+			if ( _pieces[i].IsValid() )
+			{
+				_index.Forget( _pieces[i].GetComponent<MeshComponent>( true )?.Mesh );
+				_pieces[i].Destroy();
+			}
 			_pieces[i] = null;
-			_state[i] = 0;
-			Show( i, true );
-			changed = true;
+			_meshes[i] = null;
+			_state[i] = New;
+			changed.Add( i );
 		}
 		RestoreBlocks();
-		if ( !changed ) return;
+		if ( changed.Count == 0 ) return;
 
-		for ( int s = 0; s < _shapes.Count; s++ ) _indices[s] = new List<int>( _original[s] );
+		Show( changed, true );
+		_workWhere = 0;
+		for ( int s = 0; s < _shapes.Count; s++ )
+		{
+			_indices[s] = new List<int>( _original[s] );
+			_changedShapes.Add( s );
+		}
 		UpdateCollision();
+		Version++;
 	}
 
 	/// <summary>
@@ -390,90 +625,169 @@ public sealed class DestructionCompiledMap
 		}
 	}
 
-	bool Convert( int i )
+	// The piece being built, and how far it's got
+	int _building = -1;
+	int _buildAt;
+	int _buildSlot;
+	PolygonMesh _buildMesh;
+	List<int> _buildFound;
+	Material _buildMaterial;
+	bool _buildOld;
+	Vector2 _buildScale;
+	Vertex[] _buildVertices;
+	uint[] _buildIndices;
+
+	/// <summary>
+	/// Build a piece's mesh, without showing it. False if the time was up first: carry on with it next time.
+	/// </summary>
+	bool Build( int i, RealTimeSince timer, float budgetMs )
 	{
+		if ( _state[i] != New ) return true;
 		var renderer = _renderers[i];
-		if ( !renderer.IsValid() ) return false;
+		if ( !renderer.IsValid() ) return true;
 
 		var model = renderer.Model;
 		var draw = _fragments[i];
-		var vertices = model.GetVertices();
-		var indices = model.GetIndices();
 		var start = model.GetIndexStart( draw );
 		var count = model.GetIndexCount( draw );
 		var first = model.GetBaseVertex( draw );
+		if ( _building != i )
+		{
+			if ( timer * 1000f > budgetMs ) return false;
+			if ( _building >= 0 ) _index.Forget( _buildMesh );
 
-		// Its triangles, and where they are in the world's collision
-		var positions = new List<Vector3>();
-		var found = new List<int>();
-		for ( int k = start; k < start + count; k++ ) positions.Add( vertices[(int)indices[k] + first].Position );
-		for ( int k = 0; k + 2 < count; k += 3 )
-		{
-			var key = TriangleKey( positions[k], positions[k + 1], positions[k + 2] );
-			if ( _triangles.ContainsKey( key ) ) found.Add( _triangles[key] );
-		}
-		if ( found.Count * 3 < count / 2 && !IsSolid( positions ) )
-		{
-			_state[i] = 2;
-			return false;
-		}
-
-		var material = model.Materials[draw < model.Materials.Length ? draw : 0];
-		// An older game's materials take their light from a lightmap, which a piece hasn't got, and scripts can't
-		// read their texture coordinates
-		var old = material is not null && material.ShaderName.Contains( "source1" );
-		var scale = Vector2.One;
-		if ( old )
-		{
-			var texture = material.GetTexture( "Color" );
-			if ( texture is not null ) scale = new Vector2( 4f / texture.Width, 4f / texture.Height );
-			material = LitMaterial( material );
-		}
-
-		var mesh = new PolygonMesh();
-		var h = mesh.AddVertices( positions.ToArray() );
-		for ( int k = 0; k + 2 < count; k += 3 )
-		{
-			var face = mesh.AddFace( h[k], h[k + 1], h[k + 2] );
-			if ( material is not null ) mesh.SetFaceMaterial( face, material );
-			var coords = new List<Vector2>();
-			var normal = old ? Vector3.Cross( positions[k + 1] - positions[k], positions[k + 2] - positions[k] ).Normal : Vector3.Zero;
-			for ( int c = 0; c < 3; c++ )
+			_building = i;
+			_buildAt = 0;
+			_buildMesh = new PolygonMesh();
+			_buildSlot = _index.Open( _buildMesh );
+			_buildFound = new List<int>();
+			_buildVertices = model.GetVertices();
+			_buildIndices = model.GetIndices();
+			_buildScale = Vector2.One;
+			_buildMaterial = model.Materials[draw < model.Materials.Length ? draw : 0];
+			// An older game's materials take their light from a lightmap, which a piece hasn't got, and scripts can't
+			// read their texture coordinates
+			_buildOld = _buildMaterial is not null && _buildMaterial.ShaderName.Contains( "source1" );
+			if ( _buildOld )
 			{
-				if ( old )
-				{
-					coords.Add( WorldTextureCoord( positions[k + c], normal ) * scale );
-					continue;
-				}
-				var uv = vertices[(int)indices[start + k + c] + first].TexCoord0;
-				coords.Add( new Vector2( uv.x, uv.y ) );
+				var texture = _buildMaterial.GetTexture( "Color" );
+				if ( texture is not null ) _buildScale = new Vector2( 4f / texture.Width, 4f / texture.Height );
+				_buildMaterial = LitMaterial( _buildMaterial );
 			}
-			mesh.SetFaceTextureCoords( face, coords );
 		}
 
-		var go = new GameObject( false, _names[i] );
-		go.Flags |= GameObjectFlags.NotSaved;
-		go.NetworkMode = NetworkMode.Never;
-		go.Tags.Add( "world" );
-		var mc = go.AddComponent<MeshComponent>();
-		mc.Collision = MeshComponent.CollisionType.Mesh;
-		mc.SmoothingAngle = 40f;
-		mc.Mesh = mesh;
-		go.Enabled = true;
-
-		_pieces[i] = go;
-		_state[i] = 1;
-		Show( i, false );
-
-		// Out of the world's collision: a triangle with no area is ignored
-		foreach ( var at in found )
+		var solid = 0;
+		while ( _buildAt < count )
 		{
-			var list = _indices[at / 10000000];
-			var k = at % 10000000;
-			list[k + 1] = list[k];
-			list[k + 2] = list[k];
+			if ( _buildAt > 0 && timer * 1000f > budgetMs ) return false;
+
+			// A batch of triangles at a time: adding corners costs more the bigger the mesh
+			var to = Math.Min( _buildAt + 192, count );
+			var positions = new Vector3[to - _buildAt];
+			for ( int k = 0; k < positions.Length; k++ ) positions[k] = _buildVertices[(int)_buildIndices[start + _buildAt + k] + first].Position;
+			var h = _buildMesh.AddVertices( positions );
+
+			for ( int k = 0; k + 2 < positions.Length; k += 3 )
+			{
+				var a = positions[k];
+				var b = positions[k + 1];
+				var c = positions[k + 2];
+
+				// Where it is in the world's collision
+				long at;
+				if ( _triangles.TryGetValue( TriangleKey( a, b, c ), out at ) )
+				{
+					_buildFound.Add( (int)(at / 100000000L) );
+					_buildFound.Add( (int)(at % 100000000L) );
+				}
+
+				var face = _buildMesh.AddFace( h[k], h[k + 1], h[k + 2] );
+				var index = int.Parse( face.ToString() );
+				if ( index < 0 ) continue;
+				var middle = (a + b + c) / 3f;
+				_index.Add( _buildSlot, index, middle, MathF.Max( a.Distance( middle ), MathF.Max( b.Distance( middle ), c.Distance( middle ) ) ) );
+				if ( _buildMaterial is not null ) _buildMesh.SetFaceMaterial( face, _buildMaterial );
+
+				var coords = new List<Vector2>();
+				if ( _buildOld )
+				{
+					var normal = Vector3.Cross( b - a, c - a ).Normal;
+					coords.Add( WorldTextureCoord( a, normal ) * _buildScale );
+					coords.Add( WorldTextureCoord( b, normal ) * _buildScale );
+					coords.Add( WorldTextureCoord( c, normal ) * _buildScale );
+				}
+				else
+				{
+					for ( int n = 0; n < 3; n++ )
+					{
+						var uv = _buildVertices[(int)_buildIndices[start + _buildAt + k + n] + first].TexCoord0;
+						coords.Add( new Vector2( uv.x, uv.y ) );
+					}
+				}
+				_buildMesh.SetFaceTextureCoords( face, coords );
+			}
+			_buildAt = to;
 		}
+
+		var isWorld = _buildFound.Count / 2 >= count / 6 || IsSolid( i );
+		_building = -1;
+		if ( isWorld )
+		{
+			_meshes[i] = _buildMesh;
+			_found[i] = _buildFound;
+			_state[i] = Built;
+		}
+		else
+		{
+			_index.Forget( _buildMesh );
+			_state[i] = NotWorld;
+		}
+		_buildMesh = null;
+		_buildVertices = null;
+		_buildIndices = null;
 		return true;
+	}
+
+	/// <summary>
+	/// Put built pieces in place of their originals, and take solid blocks out.
+	/// </summary>
+	void Swap( List<int> pieces, List<int> blocks )
+	{
+		var swapped = new List<int>();
+		foreach ( var i in pieces )
+		{
+			if ( _state[i] != Built ) continue;
+
+			var go = new GameObject( false, _names[i] );
+			go.Flags |= GameObjectFlags.NotSaved;
+			go.NetworkMode = NetworkMode.Never;
+			go.Tags.Add( "world" );
+			var mc = go.AddComponent<MeshComponent>();
+			mc.Collision = MeshComponent.CollisionType.Mesh;
+			mc.SmoothingAngle = 40f;
+			mc.Mesh = _meshes[i];
+			go.Enabled = true;
+			_pieces[i] = go;
+			_state[i] = Shown;
+			swapped.Add( i );
+
+			// Out of the world's collision: a triangle with no area is ignored
+			var found = _found[i];
+			for ( int f = 0; f < found.Count; f += 2 )
+			{
+				var list = _indices[found[f]];
+				var k = found[f + 1];
+				list[k + 1] = list[k];
+				list[k + 2] = list[k];
+				_changedShapes.Add( found[f] );
+			}
+		}
+		foreach ( var b in blocks ) RemoveBlock( b );
+		if ( swapped.Count == 0 ) return;
+
+		Show( swapped, false );
+		UpdateCollision();
+		Version++;
 	}
 
 	readonly Dictionary<string, Material> _litMaterials = new();
@@ -498,7 +812,7 @@ public sealed class DestructionCompiledMap
 	/// Where a point is on a texture laid out along the world's axes, in units. That's how older games' maps are
 	/// textured unless someone moved it by hand, with four texels to a unit.
 	/// </summary>
-	static Vector2 WorldTextureCoord( Vector3 p, Vector3 normal )
+	public static Vector2 WorldTextureCoord( Vector3 p, Vector3 normal )
 	{
 		var x = MathF.Abs( normal.x );
 		var y = MathF.Abs( normal.y );
@@ -510,54 +824,56 @@ public sealed class DestructionCompiledMap
 	/// <summary>
 	/// On a map with solid blocks: is there something solid right behind these triangles?
 	/// </summary>
-	bool IsSolid( List<Vector3> corners )
+	bool IsSolid( int i )
 	{
 		if ( _blocks.Count == 0 ) return false;
-		var triangles = corners.Count / 3;
+
+		var model = _renderers[i].Model;
+		var start = model.GetIndexStart( _fragments[i] );
+		var first = model.GetBaseVertex( _fragments[i] );
+		var triangles = model.GetIndexCount( _fragments[i] ) / 3;
 		foreach ( var t in new int[] { 0, triangles / 2, triangles - 1 } )
 		{
-			var a = corners[t * 3];
-			var normal = Vector3.Cross( corners[t * 3 + 1] - a, corners[t * 3 + 2] - a ).Normal;
-			var middle = (a + corners[t * 3 + 1] + corners[t * 3 + 2]) / 3f;
-			if ( _scene.Trace.Ray( middle + normal, middle - normal ).WithTag( "world" ).WithoutTags( NotSolid ).Run().Hit ) return true;
+			var a = _buildVertices[(int)_buildIndices[start + t * 3] + first].Position;
+			var b = _buildVertices[(int)_buildIndices[start + t * 3 + 1] + first].Position;
+			var c = _buildVertices[(int)_buildIndices[start + t * 3 + 2] + first].Position;
+			var normal = Vector3.Cross( b - a, c - a ).Normal;
+			if ( IsInBlock( (a + b + c) / 3f - normal * 0.5f ) ) return true;
 		}
 		return false;
 	}
 
 	/// <summary>
-	/// Show or hide a fragment of the map, by moving it far away. (Taking it out of the list would give the ones
-	/// after it the wrong triangles.) The renderer only notices when it's switched off and on.
+	/// Show or hide fragments of the map, by moving them far away. (Taking one out of the list would give the ones
+	/// after it the wrong triangles.) A renderer only notices when it's switched off and on.
 	/// </summary>
-	void Show( int i, bool show )
+	void Show( List<int> fragments, bool show )
 	{
-		var renderer = _renderers[i];
-		if ( !renderer.IsValid() ) return;
+		var renderers = new HashSet<AggregateRenderer>();
+		foreach ( var i in fragments )
+			if ( _renderers[i].IsValid() ) renderers.Add( _renderers[i] );
 
-		var node = renderer.Serialize();
-		node["Fragments"][_fragments[i]]["LocalTransform"]["Position"] = show ? "0,0,0" : "0,0,-100000";
-		renderer.DeserializeImmediately( node.AsObject() );
-		renderer.Enabled = false;
-		renderer.Enabled = true;
+		foreach ( var renderer in renderers )
+		{
+			var node = renderer.Serialize();
+			foreach ( var i in fragments )
+				if ( _renderers[i] == renderer ) node["Fragments"][_fragments[i]]["LocalTransform"]["Position"] = show ? "0,0,0" : "0,0,-100000";
+			renderer.DeserializeImmediately( node.AsObject() );
+			renderer.Enabled = false;
+			renderer.Enabled = true;
+		}
 	}
 
 	void UpdateCollision()
 	{
-		_collisionChanged = false;
-		for ( int s = 0; s < _shapes.Count; s++ )
+		foreach ( var s in _changedShapes )
 			if ( _shapes[s].IsValid() ) _shapes[s].UpdateMesh( _corners[s], _indices[s] );
+		_changedShapes.Clear();
 	}
 
 	/// <summary>
-	/// A number for a triangle made of its corners, whatever order they're in.
+	/// The same for a triangle whatever order its corners are in: their sum, rounded. (Off the grid a bit, because
+	/// maps put things on it, where the last digit would decide which way it's rounded.)
 	/// </summary>
-	static long TriangleKey( Vector3 a, Vector3 b, Vector3 c ) => CornerKey( a ) + CornerKey( b ) + CornerKey( c );
-
-	static long CornerKey( Vector3 p )
-	{
-		var x = (long)MathF.Round( p.x * 4f );
-		var y = (long)MathF.Round( p.y * 4f );
-		var z = (long)MathF.Round( p.z * 4f );
-		var k = x * 73856093L + y * 19349663L + z * 83492791L;
-		return k * k % 1000000007L * 1000003L + k;
-	}
+	static Vector3 TriangleKey( Vector3 a, Vector3 b, Vector3 c ) => (a + b + c + new Vector3( 0.06f, 0.06f, 0.06f )).SnapToGrid( 0.25f );
 }

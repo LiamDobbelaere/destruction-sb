@@ -1,5 +1,5 @@
 //
-// 2D polygon maths for bullet holes (see WorldDestruction.PunchHole). Everything here works on convex polygons
+// 2D polygon maths for cutting holes (see WorldDestruction.CutMesh). Everything here works on convex polygons
 // given counter-clockwise as Vector2 arrays, in a surface's own plane. It's plain arithmetic, so every machine
 // gets exactly the same result.
 //
@@ -59,33 +59,49 @@ public static class DestructionPolygon
 	}
 
 	/// <summary>
-	/// The part of a polygon where a x + b y &lt;= c. When a and b are about zero - the line comes from a plane
-	/// lying in the polygon's own plane - it's all of it or none, by whether c is clearly above zero there, so a
-	/// face lying on a volume's surface is never cut by it.
+	/// The part of a polygon where a x + b y &lt;= c, keeping a number for each edge (the one starting at that
+	/// corner); the edge this makes gets <paramref name="tag"/>. When a and b are about zero - the line comes from a
+	/// plane lying in the polygon's own plane - it's all of it or none, by whether c is clearly above zero there, so
+	/// a face lying on a volume's surface is never cut by it.
 	/// </summary>
-	public static Vector2[] ClipLinear( Vector2[] poly, float a, float b, float c )
+	public static void ClipTagged( List<Vector2> poly, List<int> tags, float a, float b, float c, int tag )
 	{
+		var count = poly.Count;
 		if ( a * a + b * b < 0.000001f )
 		{
 			var mid = Vector2.Zero;
 			foreach ( var p in poly ) mid += p;
-			mid /= poly.Length;
-			return c - (a * mid.x + b * mid.y) > 0.02f ? poly : new Vector2[0];
+			mid /= count;
+			if ( c - (a * mid.x + b * mid.y) <= 0.02f ) { poly.Clear(); tags.Clear(); }
+			return;
 		}
 
-		var result = new List<Vector2>();
-		for ( int i = 0; i < poly.Length; i++ )
+		var normal = new Vector2( a, b );
+		var side = new float[count];
+		var cut = false;
+		for ( int i = 0; i < count; i++ )
 		{
-			var p = poly[i];
-			var q = poly[(i + 1) % poly.Length];
-			var sp = c - (a * p.x + b * p.y);
-			var sq = c - (a * q.x + b * q.y);
-			var pIn = sp >= 0f;
-			var qIn = sq >= 0f;
-			if ( pIn ) result.Add( p );
-			if ( pIn != qIn ) result.Add( p + (q - p) * (sp / (sp - sq)) );
+			side[i] = c - Vector2.Dot( normal, poly[i] );
+			if ( side[i] < 0f ) cut = true;
 		}
-		return result.ToArray();
+		if ( !cut ) return;
+
+		var result = new List<Vector2>();
+		var resultTags = new List<int>();
+		for ( int i = 0; i < count; i++ )
+		{
+			var j = (i + 1) % count;
+			var pIn = side[i] >= 0f;
+			var qIn = side[j] >= 0f;
+			if ( pIn ) { result.Add( poly[i] ); resultTags.Add( tags[i] ); }
+			if ( pIn == qIn ) continue;
+			result.Add( poly[i] + (poly[j] - poly[i]) * (side[i] / (side[i] - side[j])) );
+			resultTags.Add( pIn ? tag : tags[i] );
+		}
+		poly.Clear();
+		poly.AddRange( result );
+		tags.Clear();
+		tags.AddRange( resultTags );
 	}
 
 	/// <summary>
@@ -101,11 +117,45 @@ public static class DestructionPolygon
 			var a = hole[i];
 			var b = hole[(i + 1) % hole.Length];
 
-			if ( (b - a).Length < 0.001f ) continue;
-			var outside = ClipHalfPlane( rest, a, b, true );
-			if ( outside.Length >= 3 && Area2( outside ) > MinArea ) pieces.Add( outside );
+			var edge = b - a;
+			if ( edge.Length < 0.001f ) continue;
 
-			rest = ClipHalfPlane( rest, a, b, false );
+			// Both sides of the edge's line in one go
+			var count = rest.Length;
+			var side = new float[count];
+			var anyIn = false;
+			var anyOut = false;
+			for ( int k = 0; k < count; k++ )
+			{
+				side[k] = Cross( edge, rest[k] - a );
+				if ( side[k] >= 0f ) anyIn = true;
+				else anyOut = true;
+			}
+			if ( !anyOut ) continue;
+			if ( !anyIn )
+			{
+				pieces.Add( rest );
+				break;
+			}
+
+			var inside = new List<Vector2>();
+			var outside = new List<Vector2>();
+			for ( int k = 0; k < count; k++ )
+			{
+				var next = (k + 1) % count;
+				if ( side[k] >= 0f ) inside.Add( rest[k] );
+				if ( side[k] <= 0f ) outside.Add( rest[k] );
+				if ( side[k] * side[next] >= 0f ) continue;
+				var p = rest[k] + (rest[next] - rest[k]) * (side[k] / (side[k] - side[next]));
+				inside.Add( p );
+				outside.Add( p );
+			}
+			if ( outside.Count >= 3 )
+			{
+				var piece = outside.ToArray();
+				if ( Area2( piece ) > MinArea ) pieces.Add( piece );
+			}
+			rest = inside.ToArray();
 		}
 		return pieces;
 	}
@@ -131,7 +181,7 @@ public static class DestructionPolygon
 	/// <summary>
 	/// Smaller pieces than this are dropped as slivers.
 	/// </summary>
-	public const float MinArea = 0.01f;
+	public const float MinArea = 0.002f;
 
 	/// <summary>
 	/// The part of a polygon inside an axis-aligned box.
