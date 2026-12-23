@@ -10,7 +10,9 @@
   "PublishUsedAssetsOnly": false,
   "PackageReferences": [],
   "EditorReferences": null,
-  "Mounts": null,
+  "Mounts": [
+    "gmod"
+  ],
   "IsStandaloneOnly": false,
   "AI": {
     "EnableMcpCommunication": true

@@ -1,0 +1,8 @@
+{
+  "Prefab": "cutting_laser/cutting_laser.prefab",
+  "Title": "Cutting Laser",
+  "Description": "Cuts straight through the map. Hold left mouse to cut; hold right mouse and scroll to change how far it reaches. World destruction has to be on.",
+  "Category": "Weapon/Utility",
+  "__references": [],
+  "__version": 0
+}

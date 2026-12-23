@@ -131,6 +131,11 @@ public sealed class DestructionFaceIndex
 	}
 
 	/// <summary>
+	/// How far a face that's been filed reaches from its middle.
+	/// </summary>
+	public float Radius( PolygonMesh mesh, int index ) => _bounds[_slots[mesh]][index * 4 + 3];
+
+	/// <summary>
 	/// The face with its middle at this point, or -1. It had this number on another machine, and mostly does here too:
 	/// not in a mesh that was sent over, which counts its faces again.
 	/// </summary>

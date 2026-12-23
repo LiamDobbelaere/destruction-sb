@@ -1,7 +1,7 @@
 //
 // World destruction for the sandbox gamemode.
 //
-// Explosions, the Destruction toolgun mode, car crashes and bullets punch holes in the map's editor meshes
+// Explosions, the Destruction toolgun mode, the Cutting Laser, car crashes and bullets make holes in the map's editor meshes
 // (MeshComponent). Terrain is left alone: it's a heightmap, far too coarse here (39 units a sample) to dig into.
 // Map meshes are open shells - faces nobody can see were deleted - so they can't be cut as solids one by one.
 // Instead every hole does two things (see Carving):
@@ -80,6 +80,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	const int KindLoose = 4;
 	/// <summary>Something that isn't connected to anything: the outline is which faces it's made of.</summary>
 	const int KindFree = 5;
+	/// <summary>What a laser swept over: the outline is the beam's start and end, before and after.</summary>
+	const int KindLaser = 6;
 	readonly Queue<int> _pendingKinds = new();
 	readonly Queue<int> _pendingIds = new();
 	readonly Queue<Vector4> _pendingA = new();
@@ -384,9 +386,12 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	static void RestoreCompiled()
 	{
 		var system = GetCurrent();
-		system?._compiled.Restore();
-		system?.RemoveCraterLights();
-		system?.RemoveChunks();
+		if ( system is null ) return;
+		// (Someone who's behind still has holes to make from before this)
+		system.ClearQueue();
+		system._compiled.Restore();
+		system.RemoveCraterLights();
+		system.RemoveChunks();
 	}
 
 	static bool IsPiece( MeshComponent mc ) => mc.GameObject.Name.StartsWith( DestructionCompiledMap.PieceName );
@@ -397,8 +402,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	static string MeshKey( MeshComponent mc ) => IsPiece( mc ) ? mc.GameObject.Name : mc.GameObject.Id.ToString();
 
 	/// <summary>
-	/// Debugging: every machine logs a summary of the world's meshes. The numbers should match between host
-	/// and clients. (Scripts can't declare console commands, so call it from code.)
+	/// Debugging: every machine logs a summary of the world's meshes. The faces should match between host
+	/// and clients. (Someone who joined later can have a few less corners: ones no face uses aren't sent.) (Scripts can't declare console commands, so call it from code.)
 	/// </summary>
 	[Rpc.Broadcast( NetFlags.HostOnly )]
 	public static void LogWorldChecksum( string label )
@@ -406,15 +411,17 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		var system = GetCurrent();
 		if ( system is null ) return;
 
-		long map = 0;
+		long faces = 0;
+		long corners = 0;
 		var meshes = 0;
 		foreach ( var mc in system.Scene.GetAllComponents<MeshComponent>() )
 		{
-			if ( !mc.IsValid() || mc.Mesh is null || !mc.Tags.Has( "world" ) ) continue;
-			map += CountFaces( mc.Mesh ) * 31 + CountVertices( mc.Mesh );
+			if ( !mc.IsValid() || mc.Mesh is null || !mc.Tags.Has( "world" ) || mc.Tags.Has( DestructionCompiledMap.Fallen ) ) continue;
+			faces += CountFaces( mc.Mesh );
+			corners += CountVertices( mc.Mesh );
 			meshes++;
 		}
-		Log.Info( $"WorldDestruction: [{label}] map checksum {map} over {meshes} meshes, {system._applied} holes applied here" );
+		Log.Info( $"WorldDestruction: [{label}] {faces} faces and {corners} corners in {meshes} meshes, {system._applied} holes applied here" );
 	}
 
 	void ProcessQueue()
@@ -449,7 +456,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		UpdateDebris();
 		UpdateChunks();
-		if ( Networking.IsHost ) SyncJoined();
+		if ( Networking.IsHost ) { SyncJoined(); CheckLaser(); }
 		if ( _pendingIds.Count == 0 && _parts.Count == 0 )
 		{
 			if ( Networking.IsHost && FindLoose() ) return;
@@ -475,8 +482,15 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			var normal = new Vector3( b.x, b.y, b.z );
 
 			// On a compiled map, the pieces around a hole may still have to be built. Then the hole waits.
-			var reach = kind >= KindLoose ? a.w + 4f : kind == KindHole ? a.w * 2f + MathF.Abs( b.w ) + 2f : BlastReach( a.w, b.w );
-			if ( !_compiled.Prepare( position, reach, FrameBudgetMs * 2f ) ) break;
+			if ( kind == KindLaser )
+			{
+				if ( !PrepareLaser( _pendingOutlines.Peek(), a.w, b.w > 0f ) ) break;
+			}
+			else
+			{
+				var reach = kind >= KindLoose ? a.w + 4f : kind == KindHole ? a.w * 2f + MathF.Abs( b.w ) + 2f : BlastReach( a.w, b.w );
+				if ( !_compiled.Prepare( position, reach, FrameBudgetMs * 2f ) ) break;
+			}
 
 			var id = _pendingIds.Dequeue();
 			_pendingKinds.Dequeue();
@@ -490,14 +504,18 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 				if ( kind == KindHole ) PunchHole( HoleVolume( position, a.w, normal, b.w, seed ), position, a.w, normal );
 				else if ( kind == KindLoose ) DropPiece( position, normal, a.w, b.w, outline );
 				else if ( kind == KindFree ) DropFaces( normal, b.w, outline );
+				else if ( kind == KindLaser ) CutLaser();
 				else StartBlast( id, position, a.w, normal, b.w, kind, seed );
 				_applied++;
 			}
 			catch ( Exception e )
 			{
-				Log.Warning( $"WorldDestruction: {(kind == KindHole ? "bullet hole" : "blast")} {id} failed: {e.Message}" );
+				Log.Warning( $"WorldDestruction: {(kind == KindHole ? "bullet hole" : kind == KindLaser ? "laser cut" : "blast")} {id} failed: {e.Message}" );
 			}
 		}
+
+		// Laser cuts come in quick succession: their meshes are only rebuilt once for all there was time for
+		if ( _parts.Count == 0 && _dirty.Count > 0 ) FinishCut();
 	}
 
 	/// <summary>
@@ -517,6 +535,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 	void ClearQueue()
 	{
+		_laser = null;
 		// (What's been cut out so far still has to show)
 		_parts.Clear();
 		FinishCut();
@@ -538,6 +557,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		_baseFaces.Clear();
 		_recentHoles.Clear();
 		_checkPosition.Clear(); _checkRadius.Clear(); _checkTries.Clear();
+		_checkSeeds.Clear(); _checkWay.Clear();
+		_laserCuts.Clear(); _laserSeeds.Clear();
 		_stage = StageNone;
 		_wide = false;
 		_holePosition.Clear(); _holeNormal.Clear(); _holeRadius.Clear(); _holeDepth.Clear(); _holeThickness.Clear(); _holeSeed.Clear();
@@ -595,6 +616,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			StartBlast( 0, top + Vector3.Left * 8f, 16f, Vector3.Up, -64f, KindDeeper, 4 );
 			while ( _parts.Count > 0 ) BlastNext();
 			DropPiece( top + Vector3.Right * 20f, Vector3.Up, 12f, 64f, "-4,-4;4,-4;4,4;-4,4" );
+			PrepareLaser( LaserOutline( top + new Vector3( -20f, 20f, 8f ), top + new Vector3( -20f, 20f, -70f ), top + new Vector3( -10f, 21f, 8f ), top + new Vector3( -10f, 21f, -70f ) ), LaserWidth, true );
+			CutLaser();
 			MeasureThickness( top + Vector3.Right * 16f, Vector3.Up );
 		}
 		catch ( Exception e )
@@ -797,7 +820,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		_dirty.Clear();
 	}
 
-	static bool IsMapMesh( MeshComponent mc ) => mc.IsValid() && mc.Enabled && mc.Mesh is not null && mc.Tags.Has( "world" );
+	static bool IsMapMesh( MeshComponent mc ) => mc.IsValid() && mc.Enabled && mc.Mesh is not null && mc.Tags.Has( "world" ) && !mc.Tags.Has( DestructionCompiledMap.Fallen );
 	//
 	// Bullet holes
 	//
@@ -878,7 +901,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			_watchedVersion = _compiled.Version;
 			_watched.Clear();
 			foreach ( var mc in Scene.GetAllComponents<MeshComponent>() )
-				if ( mc.Tags.Has( "world" ) && !mc.HideInGame ) _watched.Add( mc.GameObject );
+				if ( mc.Tags.Has( "world" ) && !mc.Tags.Has( DestructionCompiledMap.Fallen ) && !mc.HideInGame ) _watched.Add( mc.GameObject );
 			_watched.AddRange( _compiled.CollisionObjects() );
 			_seenImpacts.RemoveWhere( go => !go.IsValid() );
 			_notMarks.RemoveWhere( go => !go.IsValid() );
@@ -1027,13 +1050,21 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			if ( !tr.Hit || tr.StartedSolid ) continue;
 			// Side on, or a solid block's side that's never seen, with nothing past it
 			if ( Vector3.Dot( tr.Normal, normal ) > -0.3f ) continue;
-			var mc = tr.GameObject?.GetComponent<MeshComponent>();
-			if ( !IsMapMesh( mc ) && !_compiled.IsDrawn( tr.HitPosition, tr.Normal ) ) continue;
-			// Something else solid right up against it
-			if ( _compiled.IsInBlock( tr.HitPosition + tr.Normal * 0.5f ) && (!IsMapMesh( mc ) || IsOriginalFace( mc, tr.HitPosition, tr.Normal )) ) continue;
+			if ( !IsWayOut( tr ) ) continue;
 			return MathF.Max( reach - tr.Distance, 1f );
 		}
 		return Solid;
+	}
+
+	/// <summary>
+	/// Is what a trace hit from behind really the other side of something? Not if it's never seen, or has something else
+	/// solid right up against it.
+	/// </summary>
+	bool IsWayOut( SceneTraceResult tr )
+	{
+		var mc = tr.GameObject?.GetComponent<MeshComponent>();
+		if ( !IsMapMesh( mc ) && !_compiled.IsDrawn( tr.HitPosition, tr.Normal ) ) return false;
+		return !_compiled.IsInBlock( tr.HitPosition + tr.Normal * 0.5f ) || (IsMapMesh( mc ) && !IsOriginalFace( mc, tr.HitPosition, tr.Normal ));
 	}
 
 	/// <summary>
@@ -1096,6 +1127,260 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			if ( radius >= ChipRadius ) SpawnDebris( position + normal * 1.5f, normal, _rimMaterial, Game.Random.Int( 1, 3 ), 1.2f, 120f );
 		}
 		LastTimings = $"bullet hole r={radius:0.0}: {_carveTimings}, effects {timer * 1000f - carvedMs:0.0}ms ({touched.Count} meshes, lining {_liningFaces} faces)";
+	}
+
+	//
+	// Laser cuts. As a beam sweeps along it takes out a thin slab of everything it goes through. A slab only covers the
+	// part of the beam that has any map in it: one for each wall, usually.
+	//
+
+	/// <summary>How wide a laser cuts.</summary>
+	public const float LaserWidth = 1.6f;
+	/// <summary>It goes this far into something that has no other side: the ground.</summary>
+	const float LaserSink = 64f;
+	const float LaserMargin = 3f;
+	const int MostLaserCuts = 1000;
+
+	// Host: the cuts made so far, for the search for loose pieces, which can't see anything that thin by itself: in
+	// fours, the beam's start and end before and after
+	readonly List<Vector3> _laserCuts = new();
+	// What was cut since the last search: points on both sides of the cut, and which way the beam went
+	List<Vector3> _laserSeeds = new();
+	Vector3 _laserWay;
+	RealTimeSince _laserLast;
+	RealTimeSince _laserFirst;
+
+	/// <summary>
+	/// Cut through everything between where a laser's beam was and where it is now. Host only, and does nothing while
+	/// world destruction is off.
+	/// </summary>
+	public static void RequestLaser( Vector3 a0, Vector3 a1, Vector3 b0, Vector3 b1 )
+	{
+		if ( !Networking.IsHost ) return;
+		var system = GetCurrent();
+		if ( system is null || !system._enabled ) return;
+		system.SendLaser( a0, a1, b0, b1 );
+	}
+
+	void SendLaser( Vector3 a0, Vector3 a1, Vector3 b0, Vector3 b1 )
+	{
+		var length = MathF.Min( a0.Distance( a1 ), b0.Distance( b1 ) );
+		if ( length < 1f || a1.Distance( b1 ) < 0.1f ) return;
+
+		// Where the map is along the beam, from a row of rays between the two: from, to, and whether it's
+		// out in the open there
+		var spans = new List<Vector3>();
+		var hits = new List<Vector3>();
+		var rays = Math.Clamp( (int)(a1.Distance( b1 ) / 6f), 2, 24 );
+		for ( int i = 0; i <= rays; i++ )
+		{
+			var before = spans.Count;
+			var hitsBefore = hits.Count;
+
+			// A ray right along the side of an older cut can miss where it comes out. If it does come out just beside it,
+			// that's what counts.
+			var beside = 1f / a1.Distance( b1 );
+			for ( int attempt = 0; attempt < 3; attempt++ )
+			{
+				var t = i / (float)rays + (attempt == 0 ? 0f : attempt == 1 ? beside : -beside);
+				var from = a0 + (b0 - a0) * t;
+				var found = new List<Vector3>();
+				var at = new List<Vector3>();
+				FindSpans( from, (a1 + (b1 - a1) * t - from).Normal, length, found, at );
+				var comesOut = found.All( x => x.z > 0f );
+				if ( attempt > 0 && !comesOut ) continue;
+				if ( attempt > 0 )
+				{
+					spans.RemoveRange( before, spans.Count - before );
+					hits.RemoveRange( hitsBefore, hits.Count - hitsBefore );
+				}
+				spans.AddRange( found );
+				if ( i == rays / 2 ) hits.AddRange( at );
+				if ( comesOut ) break;
+			}
+		}
+		if ( spans.Count == 0 ) return;
+		spans.Sort( ( Vector3 a, Vector3 b ) => a.x.CompareTo( b.x ) );
+
+		var wayA = (a1 - a0).Normal;
+		var wayB = (b1 - b0).Normal;
+		for ( int i = 0; i < spans.Count; i++ )
+		{
+			var near = spans[i].x;
+			var far = spans[i].y;
+			var comesOut = spans[i].z > 0f;
+			while ( i + 1 < spans.Count && spans[i + 1].x <= far + 1f )
+			{
+				i++;
+				// (Some of the beam can come out while the rest doesn't. Then it's lined: better that than a gap.)
+				comesOut &= spans[i].z > 0f;
+				far = MathF.Max( far, spans[i].y );
+			}
+			near = MathF.Max( near, 0f );
+			if ( far > length )
+			{
+				far = length;
+				comesOut = false;
+			}
+			// (Never quite as deep as the last one either)
+			if ( !comesOut ) far -= Game.Random.Float( 0f, 4f ) + (_nextId % 2) * 5f;
+			if ( far - near < 0.5f ) continue;
+
+			var p0 = a0 + wayA * near;
+			var p1 = a0 + wayA * far;
+			var q0 = b0 + wayB * near;
+			var q1 = b0 + wayB * far;
+			// (Never quite as wide as the last one: two sides in the same place would be hard to tell apart)
+			var width = LaserWidth * (_nextId % 2 == 0 ? 1f : 1.15f) * (1f + Game.Random.Float( 0f, 0.1f ));
+			Send( KindLaser, _nextId++, new Vector4( (p0 + p1 + q0 + q1) * 0.25f, width ), new Vector4( 0f, 0f, 0f, comesOut ? 1f : 0f ), 0, LaserOutline( p0, p1, q0, q1 ) );
+
+			// (Where it ends inside something, both sides are still connected there)
+			if ( !comesOut )
+			{
+				p1 -= wayA * 10f;
+				q1 -= wayB * 10f;
+			}
+			_laserCuts.Add( p0 ); _laserCuts.Add( p1 ); _laserCuts.Add( q0 ); _laserCuts.Add( q1 );
+		}
+		if ( _laserCuts.Count > MostLaserCuts * 4 ) _laserCuts.RemoveRange( 0, _laserCuts.Count - MostLaserCuts * 4 );
+
+		// Look for loose pieces from both sides of it
+		if ( _laserSeeds.Count == 0 )
+		{
+			_laserFirst = 0;
+			_laserWay = Vector3.Zero;
+		}
+		_laserLast = 0;
+		_laserWay += wayA + wayB;
+		var side = Vector3.Cross( wayA + wayB, b1 - a1 ).Normal * 4f;
+		foreach ( var hit in hits )
+		{
+			_laserSeeds.Add( hit + side );
+			_laserSeeds.Add( hit - side );
+		}
+	}
+
+	/// <summary>
+	/// Where a beam is in the map: rays there see where it goes in, and back where it comes out. Something it goes into
+	/// without coming out again has no other side.
+	/// </summary>
+	void FindSpans( Vector3 from, Vector3 way, float length, List<Vector3> spans, List<Vector3> hits )
+	{
+		var goesIn = new List<float>();
+		// How far each of those can go on without coming out
+		var sinks = new List<float>();
+		var comesOut = new List<float>();
+		for ( int pass = 0; pass < 2; pass++ )
+		{
+			var at = 0f;
+			for ( int i = 0; i < 96 && at < length; i++ )
+			{
+				var tr = pass == 0 ? TraceMap( from + way * at, from + way * length ) : TraceMap( from + way * (length - at), from );
+				if ( !tr.Hit ) break;
+				if ( tr.StartedSolid )
+				{
+					at += 4f;
+					continue;
+				}
+				at += tr.Distance;
+				if ( pass == 0 )
+				{
+					var mc = tr.GameObject?.GetComponent<MeshComponent>();
+					var lining = IsMapMesh( mc ) && !IsOriginalFace( mc, tr.HitPosition, tr.Normal );
+					// The end of an older cut isn't a new surface: going on from there would only make it deeper every time.
+					// And from one side of an older cut to the other, it goes no deeper than it would have without it.
+					if ( !lining || Vector3.Dot( tr.Normal, way ) > -0.9f || !HasFace( mc, tr.HitPosition, tr.Normal, true ) )
+					{
+						var sink = at + LaserSink;
+						if ( lining && sinks.Count > 0 && sinks[sinks.Count - 1] > at ) sink = sinks[sinks.Count - 1];
+						goesIn.Add( at );
+						sinks.Add( sink );
+					}
+				}
+				else if ( IsWayOut( tr ) ) comesOut.Add( length - at );
+				at += 0.2f;
+			}
+		}
+		comesOut.Reverse();
+
+		for ( int i = 0; i < goesIn.Count; i++ )
+		{
+			var x = goesIn[i];
+			var next = i + 1 < goesIn.Count ? goesIn[i + 1] : float.MaxValue;
+			var end = MathF.Min( sinks[i], next );
+			// (Straight on into something else isn't an end)
+			var open = end == next ? 1f : 0f;
+			foreach ( var y in comesOut )
+			{
+				if ( y < x || y > next ) continue;
+				end = y + LaserMargin;
+				open = 1f;
+				break;
+			}
+			spans.Add( new Vector3( x - LaserMargin, end, open ) );
+			hits.Add( from + way * x );
+		}
+		for ( int i = 0; i < comesOut.Count; i++ )
+		{
+			var y = comesOut[i];
+			spans.Add( new Vector3( y - LaserMargin, y + LaserMargin, 1f ) );
+			hits.Add( from + way * y );
+		}
+	}
+
+	static string LaserOutline( Vector3 a0, Vector3 a1, Vector3 b0, Vector3 b1 )
+	{
+		var numbers = new List<string>();
+		foreach ( var p in new Vector3[] { a0, a1, b0, b1 } )
+		{
+			numbers.Add( Written( p.x ) );
+			numbers.Add( Written( p.y ) );
+			numbers.Add( Written( p.z ) );
+		}
+		return string.Join( ",", numbers );
+	}
+
+	/// <summary>The next laser cut in the queue, while the map around it's still being made editable.</summary>
+	DestructionVolume _laser;
+
+	bool PrepareLaser( string outline, float width, bool comesOut )
+	{
+		if ( _laser is null )
+		{
+			var numbers = outline.Split( ',' );
+			var points = new Vector3[4];
+			for ( int i = 0; i < 4; i++ ) points[i] = new Vector3( numbers[i * 3].ToFloat(), numbers[i * 3 + 1].ToFloat(), numbers[i * 3 + 2].ToFloat() );
+			_laser = DestructionVolume.Slab( points[0], points[1], points[2], points[3], width, comesOut );
+		}
+		foreach ( var centre in _laser.Spheres )
+			if ( !_compiled.Prepare( centre, _laser.SphereRadius + 2f, FrameBudgetMs * 2f ) ) return false;
+		return true;
+	}
+
+	void CutLaser()
+	{
+		RealTimeSince timer = 0;
+		var volume = _laser;
+		_laser = null;
+		var touched = Carve( volume, 60f, LaserShade );
+		LastTimings = $"laser {volume.Outer * 2f:0}: {timer * 1000f:0.0}ms, {_carveTimings} ({touched.Count} meshes, lining {_liningFaces} faces)";
+		if ( touched.Count > 0 && !_warming ) WakePhysics( volume.Centre, volume.Outer );
+	}
+
+	/// <summary>
+	/// Host: look for loose pieces once the beam has stopped, and now and then while it hasn't.
+	/// </summary>
+	void CheckLaser()
+	{
+		if ( _laserSeeds.Count == 0 || (_laserLast < 0.2f && _laserFirst < 1.5f) ) return;
+
+		var box = BBox.FromPoints( _laserSeeds );
+		CheckLoose( box.Center, MathF.Max( box.Size.Length * 0.5f, 32f ) );
+		// (The newest first: that's where something came loose)
+		_laserSeeds.Reverse();
+		_checkSeeds[0] = _laserSeeds;
+		_checkWay[0] = _laserWay.Normal;
+		_laserSeeds = new List<Vector3>();
 	}
 
 	//
@@ -1210,11 +1495,12 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		// In the same order on every machine
 		var meshes = new List<MeshComponent>();
-		foreach ( var go in Scene.FindInPhysics( new Sphere( volume.Centre, volume.Outer + 0.5f ) ) )
-		{
-			var mc = go.GetComponent<MeshComponent>();
-			if ( IsMapMesh( mc ) && !meshes.Contains( mc ) ) meshes.Add( mc );
-		}
+		foreach ( var centre in volume.Spheres )
+			foreach ( var go in Scene.FindInPhysics( new Sphere( centre, volume.SphereRadius + 0.5f ) ) )
+			{
+				var mc = go.GetComponent<MeshComponent>();
+				if ( IsMapMesh( mc ) && !meshes.Contains( mc ) ) meshes.Add( mc );
+			}
 		meshes.Sort( ( MeshComponent a, MeshComponent b ) => string.CompareOrdinal( MeshKey( a ), MeshKey( b ) ) );
 
 		// Bigger holes keep bigger pieces
@@ -1227,7 +1513,13 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		foreach ( var mc in meshes )
 		{
 			faces.Clear();
-			_index.Near( mc.Mesh, mc.WorldTransform, volume.Centre, volume.Outer, faces );
+			if ( volume.Spheres.Length == 1 ) _index.Near( mc.Mesh, mc.WorldTransform, volume.Centre, volume.Outer, faces );
+			else
+			{
+				foreach ( var centre in volume.Spheres ) _index.Near( mc.Mesh, mc.WorldTransform, centre, volume.SphereRadius, faces );
+				faces = faces.Distinct().ToList();
+				faces.Sort();
+			}
 			if ( faces.Count == 0 ) continue;
 
 			var before = _rimFace.Count;
@@ -1305,6 +1597,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		foreach ( var index in faces )
 		{
+			if ( !volume.Reaches( _index.Middle( mesh, index ), _index.Radius( mesh, index ) + 0.02f ) ) continue;
+
 			// The engine drops faces it finds degenerate when it tidies a mesh, without saying which, so the
 			// index can still list one. A removed face has no edges (and reading its corners would throw).
 			var face = mesh.FaceHandleFromIndex( index );
@@ -1434,7 +1728,12 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// <summary>
 	/// Is there a face of the map itself, not a lining, at this point of a mesh?
 	/// </summary>
-	bool IsOriginalFace( MeshComponent mc, Vector3 point, Vector3 normal )
+	bool IsOriginalFace( MeshComponent mc, Vector3 point, Vector3 normal ) => HasFace( mc, point, normal, false );
+
+	/// <summary>
+	/// Is there a face of the map itself at this point of a mesh? Or of a laser's lining, if that's asked for.
+	/// </summary>
+	bool HasFace( MeshComponent mc, Vector3 point, Vector3 normal, bool laser )
 	{
 		var near = new List<int>();
 		var corners = new List<Vector3>();
@@ -1442,7 +1741,9 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		foreach ( var index in near )
 		{
 			var face = mc.Mesh.FaceHandleFromIndex( index );
-			if ( mc.Mesh.GetFaceEdges( face ).Length < 3 || IsLiningShade( ShadeOf( mc.Mesh, index ) ) ) continue;
+			if ( mc.Mesh.GetFaceEdges( face ).Length < 3 ) continue;
+			var shade = ShadeOf( mc.Mesh, index );
+			if ( laser ? shade.r != LaserShade.r || shade.g != LaserShade.g : IsLiningShade( shade ) ) continue;
 			corners.Clear();
 			foreach ( var vert in mc.Mesh.GetFaceVertices( face ) ) corners.Add( mc.WorldTransform.PointToWorld( mc.Mesh.GetVertexPosition( vert ) ) );
 			var n = NewellNormal( corners ).Normal;
@@ -1767,6 +2068,9 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// </summary>
 	static readonly Color32[] Shades = { new Color( 0.35f, 0.33f, 0.31f ).ToColor32(), new Color( 0.5f, 0.47f, 0.44f ).ToColor32() };
 
+	/// <summary>Burnt. No other lining is this colour, so it also tells where a laser has been.</summary>
+	static readonly Color32 LaserShade = new Color( 0.2f, 0.17f, 0.15f ).ToColor32();
+
 	/// <summary>Turns grass, or whatever's on top, into something like the earth under it.</summary>
 	static readonly Color32 SoilShade = new Color( 0.5f, 0.34f, 0.24f ).ToColor32();
 
@@ -2048,6 +2352,9 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	readonly List<float> _checkRadius = new();
 	readonly List<int> _checkTries = new();
 	const int MostTries = 4;
+	/// <summary>For a laser: where to start, because it doesn't leave the edges a hole does, and which way it went.</summary>
+	readonly List<List<Vector3>> _checkSeeds = new();
+	readonly List<Vector3> _checkWay = new();
 
 	// How far it's got with the first of those
 	const int StageNone = 0;
@@ -2068,7 +2375,9 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		// Once is enough for a lot of hits in the same place
 		for ( int i = _checkPosition.Count - 1; i >= 0; i-- )
 		{
-			if ( _checkPosition[i].Distance( position ) > radius * 0.5f || _checkRadius[i] > radius * 1.25f ) continue;
+			if ( _checkSeeds[i].Count > 0 || _checkPosition[i].Distance( position ) > radius * 0.5f || _checkRadius[i] > radius * 1.25f ) continue;
+			_checkSeeds.RemoveAt( i );
+			_checkWay.RemoveAt( i );
 			_checkPosition.RemoveAt( i );
 			_checkRadius.RemoveAt( i );
 			_checkTries.RemoveAt( i );
@@ -2078,6 +2387,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		_checkPosition.Insert( 0, position );
 		_checkRadius.Insert( 0, radius );
 		_checkTries.Insert( 0, 0 );
+		_checkSeeds.Insert( 0, new List<Vector3>() );
+		_checkWay.Insert( 0, Vector3.Zero );
 	}
 
 	void NextCheck()
@@ -2085,6 +2396,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		_checkPosition.RemoveAt( 0 );
 		_checkRadius.RemoveAt( 0 );
 		_checkTries.RemoveAt( 0 );
+		_checkSeeds.RemoveAt( 0 );
+		_checkWay.RemoveAt( 0 );
 		_stage = StageNone;
 		_wide = false;
 	}
@@ -2123,6 +2436,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// <summary>Which of those are nowhere near anything: crumbs.</summary>
 	readonly List<int> _crumbs = new();
 	int _edgeAt;
+	int _cutAt;
 	bool _following;
 	/// <summary>Where it started following things.</summary>
 	readonly List<Vector3> _started = new();
@@ -2134,13 +2448,18 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	{
 		var position = _checkPosition[0];
 		_grid ??= new DestructionGrid();
-		_grid.Start( Scene.Trace.WithTag( "world" ).WithoutTags( DestructionCompiledMap.NotSolid ), position, MathF.Max( _checkRadius[0] * 0.08f, 6f ) * (_wide ? 2f : 1f) );
+		var laser = _checkSeeds[0].Count > 0;
+		var cell = laser ? MathF.Max( (_checkRadius[0] * 2f + 240f) / DestructionGrid.Size, 6f ) : MathF.Max( _checkRadius[0] * 0.08f, 6f );
+		// (With a laser it's as easy to cut loose something big)
+		_grid.Start( Scene.Trace.WithTag( "world" ).WithoutTags( DestructionCompiledMap.NotSolid ), position, cell * (_wide ? 2f : 1f), laser && _wide ? 4000 : 1000 );
+		_cutAt = 0;
 		_edges.Clear(); _edgeMesh.Clear(); _edgeFace.Clear(); _crumbs.Clear(); _started.Clear();
 		_edgeAt = 0;
 		_following = false;
 		_lookAt = 0;
 		_lookMeshes.Clear();
-		foreach ( var go in Scene.FindInPhysics( new Sphere( position, _checkRadius[0] * 1.6f + 8f ) ) )
+		_edges.AddRange( _checkSeeds[0] );
+		if ( !laser ) foreach ( var go in Scene.FindInPhysics( new Sphere( position, _checkRadius[0] * 1.6f + 8f ) ) )
 		{
 			var mc = go.GetComponent<MeshComponent>();
 			if ( IsMapMesh( mc ) && !_lookMeshes.Contains( mc ) ) _lookMeshes.Add( mc );
@@ -2150,6 +2469,12 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 	void FindEdges( RealTimeSince timer )
 	{
+		for ( ; _cutAt + 3 < _laserCuts.Count; _cutAt += 4 )
+		{
+			if ( timer * 1000f > LookBudgetMs ) return;
+			_grid.AddCut( _laserCuts[_cutAt], _laserCuts[_cutAt + 1], _laserCuts[_cutAt + 2], _laserCuts[_cutAt + 3] );
+		}
+
 		var faces = new List<int>();
 		for ( ; _lookAt < _lookMeshes.Count; _lookAt++ )
 		{
@@ -2192,11 +2517,11 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 				var cell = _grid.Near( edge );
 				if ( cell < 0 )
 				{
-					if ( _grid.At( edge ) >= 0 ) _crumbs.Add( _edgeAt - 1 );
+					if ( _edgeAt <= _edgeFace.Count && _grid.At( edge ) >= 0 && _grid.Near( edge, true ) < 0 ) _crumbs.Add( _edgeAt - 1 );
 					continue;
 				}
 				// Been there, and started close by. (From further away it may only have come through a neck.)
-				if ( _grid.What( cell ) > 0 && _started.Any( p => p.Distance( edge ) < close ) ) continue;
+				if ( _grid.What( cell ) > 0 && (_grid.FarEnough > 1000 || _started.Any( p => p.Distance( edge ) < close )) ) continue;
 				_started.Add( edge );
 				_grid.Follow( cell );
 				_following = true;
@@ -2276,6 +2601,21 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			if ( IsMapMesh( mc ) ) AddFree( lines, MeshKey( mc ), mc.Mesh, mc.WorldTransform, middle, reach );
 		}
 		for ( int i = 0; i < _wholeMeshes.Count; i++ ) AddFree( lines, _wholeKeys[i], _wholeMeshes[i], Transform.Zero, middle, reach );
+
+		// What a laser cut out fits its hole exactly, and would only sit there. So it's pushed out: down if the beam was
+		// steep, and otherwise away. Not if it's big: that slides or topples by itself.
+		var push = _checkWay[0];
+		if ( push != Vector3.Zero )
+		{
+			push = MathF.Abs( push.z ) > 0.7f ? Vector3.Down : push.WithZ( 0f ).Normal;
+			var thickness = MathF.Abs( push.x ) * box.Size.x + MathF.Abs( push.y ) * box.Size.y + MathF.Abs( push.z ) * box.Size.z;
+			if ( thickness < 72f && lines.Count > 0 )
+			{
+				Send( KindFree, _nextId++, new Vector4( middle, reach ), new Vector4( -push, thickness ), 0, string.Join( "\n", lines ) );
+				_stage = StageFollow;
+				return;
+			}
+		}
 		SendFaces( lines, middle, reach, 0f );
 		_stage = StageFollow;
 	}
@@ -2461,6 +2801,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		go.Flags |= GameObjectFlags.NotSaved;
 		go.NetworkMode = NetworkMode.Never;
 		go.Tags.Add( thickness > 0f ? LooseningTag : ChunkTag );
+		go.Tags.Add( DestructionCompiledMap.Fallen );
 		go.WorldPosition = middle;
 		var part = go.AddComponent<MeshComponent>();
 		part.Collision = MeshComponent.CollisionType.Hull;

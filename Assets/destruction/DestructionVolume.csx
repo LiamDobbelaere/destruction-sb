@@ -2,7 +2,7 @@
 // The shape of a hole, and its lining.
 //
 // Every hole is a convex volume made of flat faces: a rough chunk for a blast (several of
-// them, one after another), a cone or a tube for a bullet. Cutting
+// them, one after another), a cone or a tube for a bullet, a thin slab for a laser. Cutting
 // it out of the map's faces leaves edges on the volume's surface: the hole's rim. The lining is whatever part of the
 // volume's own surface is behind the map faces the rim is on. It's worked out from the rim alone, so wherever a face
 // was cut there's lining right behind the cut, whatever's behind it in the map - a solid wall, or nothing at all.
@@ -150,6 +150,19 @@ public sealed class DestructionVolume
 	public float Inner;
 	public float Outer;
 
+	/// <summary>
+	/// Spheres that hold all of it between them, and how big they are: one for most, a row of them for a long one.
+	/// </summary>
+	public Vector3[] Spheres;
+	public float SphereRadius;
+	/// <summary>Which of its faces are known to be out in the open, so there's never lining there. Null if none are.</summary>
+	public bool[] Open;
+	/// <summary>
+	/// The face where it ends inside something, or -1. That's always lined: the faces next to it can be in an older cut,
+	/// and say nothing about it.
+	/// </summary>
+	public int End = -1;
+
 	int _separating;
 
 	public static DestructionVolume Create( Vector3[] points, DestructionTopology topology )
@@ -174,7 +187,77 @@ public sealed class DestructionVolume
 			volume.Distances[j] = Vector3.Dot( n, a );
 			volume.Inner = MathF.Min( volume.Inner, volume.Distances[j] - Vector3.Dot( n, centre ) );
 		}
+		volume.Spheres = new Vector3[] { centre };
+		volume.SphereRadius = volume.Outer;
 		return volume;
+	}
+
+	/// <summary>
+	/// What a laser takes out as it sweeps from one place to another: a thin slab between the beam's start and end
+	/// where it was (a) and where it is now (b). It starts out in the open, and may come out there again.
+	/// </summary>
+	public static DestructionVolume Slab( Vector3 a0, Vector3 a1, Vector3 b0, Vector3 b1, float width, bool comesOut )
+	{
+		var along = (a1 - a0 + b1 - b0).Normal;
+		var n = Vector3.Cross( along, b0 - a0 + b1 - a1 ).Normal;
+		var half = width * 0.5f;
+
+		// It reaches a little over at both sides, so it joins up with the ones before and after
+		var over = Vector3.Cross( n, along ).Normal * half;
+		if ( Vector3.Dot( over, b0 - a0 + b1 - a1 ) < 0f ) over = -over;
+		a0 -= over; a1 -= over; b0 += over; b1 += over;
+		var points = new Vector3[]
+		{
+			a0 + n * half, a1 + n * half, b1 + n * half, b0 + n * half,
+			a0 - n * half, a1 - n * half, b1 - n * half, b0 - n * half,
+		};
+
+		var faces = new List<int[]>();
+		for ( int i = 0; i < 4; i++ ) faces.Add( new int[] { i, (i + 1) % 4, 4 + (i + 1) % 4, 4 + i } );
+
+		// The beam can turn as it sweeps. Then the flat sides are two triangles each, folded outwards.
+		var fold = Vector3.Dot( n, a0 + b1 - a1 - b0 );
+		if ( MathF.Abs( fold ) < 0.01f )
+		{
+			faces.Add( new int[] { 0, 1, 2, 3 } );
+			faces.Add( new int[] { 4, 5, 6, 7 } );
+		}
+		else
+		{
+			var front = fold > 0f ? 0 : 4;
+			var back = 4 - front;
+			faces.Add( new int[] { front, front + 1, front + 2 } );
+			faces.Add( new int[] { front, front + 2, front + 3 } );
+			faces.Add( new int[] { back, back + 1, back + 3 } );
+			faces.Add( new int[] { back + 1, back + 2, back + 3 } );
+		}
+
+		var volume = Create( points, DestructionTopology.From( faces, points ) );
+		volume.Open = new bool[faces.Count];
+		volume.Open[1] = comesOut;
+		volume.Open[3] = true;
+		if ( !comesOut ) volume.End = 1;
+		var wide = MathF.Max( a0.Distance( b0 ), a1.Distance( b1 ) );
+		var length = MathF.Max( a0.Distance( a1 ), b0.Distance( b1 ) );
+		var count = Math.Clamp( (int)MathF.Ceiling( length / MathF.Max( wide, 32f ) ), 1, 32 );
+		volume.Spheres = new Vector3[count];
+		for ( int i = 0; i < count; i++ )
+		{
+			var t = (i + 0.5f) / count;
+			volume.Spheres[i] = (a0 + (a1 - a0) * t + b0 + (b1 - b0) * t) * 0.5f;
+		}
+		volume.SphereRadius = new Vector2( wide * 0.5f + half, length / count * 0.5f + half ).Length + 0.5f;
+		return volume;
+	}
+
+	/// <summary>
+	/// Can something this big around here reach into it? Quicker than looking at its corners.
+	/// </summary>
+	public bool Reaches( Vector3 middle, float radius )
+	{
+		for ( int i = Normals.Length - 1; i >= 0; i-- )
+			if ( Vector3.Dot( Normals[i], middle ) - Distances[i] > radius ) return false;
+		return true;
 	}
 
 	/// <summary>
@@ -331,7 +414,14 @@ public static class DestructionLining
 		var done = new bool[faces.Count];
 		for ( int j = 0; j < faces.Count; j++ )
 		{
-			if ( byFace[j] is null ) continue;
+			if ( volume.Open is not null && volume.Open[j] )
+			{
+				// What's next to it without rim in between is in the open too
+				foreach ( var next in volume.Topology.Neighbours[j] ) votes[next] -= 1000f;
+				done[j] = true;
+				continue;
+			}
+			if ( byFace[j] is null || j == volume.End ) continue;
 
 			var f = faces[j];
 			var n = volume.Normals[j];
@@ -421,6 +511,14 @@ public static class DestructionLining
 		for ( int j = 0; j < faces.Count; j++ )
 		{
 			if ( done[j] ) continue;
+			if ( j == volume.End )
+			{
+				done[j] = true;
+				var end = new Vector3[faces[j].Length];
+				for ( int k = 0; k < end.Length; k++ ) end[k] = volume.Points[faces[j][end.Length - 1 - k]];
+				output.Add( end );
+				continue;
+			}
 			group.Clear();
 			group.Add( j );
 			done[j] = true;
@@ -430,7 +528,7 @@ public static class DestructionLining
 				vote += votes[group[q]];
 				foreach ( var next in volume.Topology.Neighbours[group[q]] )
 				{
-					if ( done[next] ) continue;
+					if ( done[next] || next == volume.End ) continue;
 					done[next] = true;
 					group.Add( next );
 				}

@@ -10,6 +10,9 @@
 // Whether a cell has something in it is only found out when it's needed, with rays through the middle of its row of
 // cells, along each axis. Physics is a lot faster at that than going through faces in script.
 //
+// A laser's cut is much thinner than a cell, so the grid can't see it. Those are given to it: it never goes from one
+// cell to another through one.
+//
 // (It only says what's loose. WorldDestruction decides where to look and what to do about it.)
 //
 
@@ -18,7 +21,7 @@ public sealed class DestructionGrid
 	public const int Size = 96;
 
 	/// <summary>Following this many cells without coming to an end means it's held.</summary>
-	const int FarEnough = 1000;
+	public int FarEnough = 1000;
 	/// <summary>
 	/// The most cells across a neck, how many it needs to have before it for each of those, and how much wider that has
 	/// to have been: a pillar that's as thin everywhere is fine.
@@ -52,8 +55,10 @@ public sealed class DestructionGrid
 				}
 	}
 
-	public void Start( SceneTrace trace, Vector3 centre, float cell )
+	public void Start( SceneTrace trace, Vector3 centre, float cell, int farEnough )
 	{
+		FarEnough = farEnough;
+		_cutSides.Clear(); _cutEnds.Clear(); _cutsNear.Clear();
 		Array.Clear( _cells, 0, _cells.Length );
 		Array.Clear( _rows, 0, _rows.Length );
 		_trace = trace;
@@ -115,6 +120,86 @@ public sealed class DestructionGrid
 		}
 	}
 
+	// The cuts: for each, the planes of its flat side and its four edges (facing out), and which ones are near a cell
+	readonly List<Vector3> _cutSides = new();
+	readonly List<float> _cutEnds = new();
+	readonly Dictionary<int, List<int>> _cutsNear = new();
+
+	/// <summary>
+	/// Add a cut: the start and end of the beam where it began, and where it got to.
+	/// </summary>
+	public void AddCut( Vector3 a0, Vector3 a1, Vector3 b0, Vector3 b1 )
+	{
+		var middle = (a0 + a1 + b0 + b1) * 0.25f;
+		var half = Cell * Size * 0.5f;
+		var away = middle - _origin - new Vector3( half, half, half );
+		var reach = half + MathF.Max( a0.Distance( b1 ), a1.Distance( b0 ) );
+		if ( MathF.Abs( away.x ) > reach || MathF.Abs( away.y ) > reach || MathF.Abs( away.z ) > reach ) return;
+
+		var n = Vector3.Cross( a1 - a0 + b1 - b0, b0 - a0 + b1 - a1 ).Normal;
+		if ( n.Length < 0.5f ) return;
+
+		var number = _cutSides.Count / 5;
+		_cutSides.Add( n );
+		_cutEnds.Add( Vector3.Dot( n, middle ) );
+		var ring = new Vector3[] { a0, a1, b1, b0 };
+		for ( int i = 0; i < 4; i++ )
+		{
+			var side = Vector3.Cross( n, ring[(i + 1) % 4] - ring[i] ).Normal;
+			if ( Vector3.Dot( side, ring[i] - middle ) < 0f ) side = -side;
+			_cutSides.Add( side );
+			// (A little over, so there's no way between one and the next)
+			_cutEnds.Add( Vector3.Dot( side, ring[i] ) + 1f );
+		}
+
+		// Every cell a step through it could start or end in
+		var along = (a1 - a0 + b1 - b0).Normal;
+		var across = Vector3.Cross( n, along );
+		var from = Vector2.Zero;
+		var to = Vector2.Zero;
+		foreach ( var p in ring )
+		{
+			var at = new Vector2( Vector3.Dot( p - middle, along ), Vector3.Dot( p - middle, across ) );
+			from = Vector2.Min( from, at );
+			to = Vector2.Max( to, at );
+		}
+		var step = Cell * 0.7f;
+		for ( var x = from.x - Cell; x < to.x + Cell + step; x += step )
+			for ( var y = from.y - Cell; y < to.y + Cell + step; y += step )
+				for ( int side = -1; side <= 1; side++ )
+				{
+					var cell = At( middle + along * x + across * y + n * (side * Cell * 0.6f) );
+					if ( cell < 0 ) continue;
+					if ( !_cutsNear.ContainsKey( cell ) ) _cutsNear[cell] = new List<int>();
+					var near = _cutsNear[cell];
+					if ( near.Count == 0 || near[near.Count - 1] != number ) near.Add( number );
+				}
+	}
+
+	/// <summary>
+	/// Is there a cut between a point in one cell and a point in another?
+	/// </summary>
+	bool IsCut( int a, Vector3 from, int b, Vector3 to )
+	{
+		if ( _cutsNear.ContainsKey( a ) && AnyBetween( _cutsNear[a], from, to ) ) return true;
+		return b != a && _cutsNear.ContainsKey( b ) && AnyBetween( _cutsNear[b], from, to );
+	}
+
+	bool AnyBetween( List<int> cuts, Vector3 from, Vector3 to )
+	{
+		foreach ( var number in cuts )
+		{
+			var i = number * 5;
+			var f = Vector3.Dot( _cutSides[i], from ) - _cutEnds[i];
+			var t = Vector3.Dot( _cutSides[i], to ) - _cutEnds[i];
+			if ( (f > 0f) == (t > 0f) ) continue;
+			var p = from + (to - from) * (f / (f - t));
+			if ( Vector3.Dot( _cutSides[i + 1], p ) <= _cutEnds[i + 1] && Vector3.Dot( _cutSides[i + 2], p ) <= _cutEnds[i + 2]
+				&& Vector3.Dot( _cutSides[i + 3], p ) <= _cutEnds[i + 3] && Vector3.Dot( _cutSides[i + 4], p ) <= _cutEnds[i + 4] ) return true;
+		}
+		return false;
+	}
+
 	// What's being followed: the front it's got to, the next one, and everywhere it's been
 	int _id;
 	List<int> _front = new();
@@ -132,12 +217,15 @@ public sealed class DestructionGrid
 	public bool IsHeld;
 
 	/// <summary>
-	/// A cell with something in it at this point or right next to it, or -1.
+	/// A cell with something in it at this point or right next to it, or -1. On the same side of any cuts, unless
+	/// they don't matter.
 	/// </summary>
-	public int Near( Vector3 point )
+	public int Near( Vector3 point, bool anySide = false )
 	{
 		var cell = At( point );
-		if ( cell < 0 || IsFull( cell ) ) return cell;
+		if ( cell < 0 ) return cell;
+		anySide |= _cutsNear.Count == 0;
+		if ( IsFull( cell ) && (anySide || !IsCut( cell, point, cell, Middle( cell ) )) ) return cell;
 		var result = -1;
 		var nearest = float.MaxValue;
 		foreach ( var step in _around )
@@ -145,6 +233,7 @@ public sealed class DestructionGrid
 			if ( !IsFull( cell + step ) ) continue;
 			var distance = Middle( cell + step ).Distance( point );
 			if ( distance >= nearest ) continue;
+			if ( !anySide && IsCut( cell, point, cell + step, Middle( cell + step ) ) ) continue;
 			nearest = distance;
 			result = cell + step;
 		}
@@ -176,6 +265,7 @@ public sealed class DestructionGrid
 	/// </summary>
 	public bool Go( RealTimeSince timer, float budgetMs )
 	{
+		var cuts = _cutsNear.Count > 0;
 		while ( true )
 		{
 			for ( ; _frontAt < _front.Count; _frontAt++ )
@@ -195,6 +285,7 @@ public sealed class DestructionGrid
 					var what = _cells[n];
 					if ( what == Empty || what == _id ) continue;
 					if ( what == Unknown && !IsFull( n ) ) continue;
+					if ( cuts && IsCut( cell, Middle( cell ), n, Middle( n ) ) ) continue;
 					_cells[n] = _id;
 					_nextFront.Add( n );
 					_been.Add( n );

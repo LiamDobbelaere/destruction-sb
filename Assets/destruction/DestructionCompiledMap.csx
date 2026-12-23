@@ -28,7 +28,13 @@ public sealed class DestructionCompiledMap
 	/// <summary>
 	/// Tags of parts of a map's collision that aren't something to make a hole in.
 	/// </summary>
-	public static readonly string[] NotSolid = { "clipping", "source1_sky", "water" };
+	public static readonly string[] NotSolid = { "clipping", "source1_sky", "water", Fallen };
+
+	/// <summary>
+	/// Tag on a piece that has fallen out of the map. The engine calls anything with a mesh part of the world, but these
+	/// aren't any more: they lie somewhere else on every machine.
+	/// </summary>
+	public const string Fallen = "destruction_fallen";
 
 	public const string PieceName = "destruction piece ";
 
