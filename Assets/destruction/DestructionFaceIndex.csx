@@ -70,6 +70,7 @@ public sealed class DestructionFaceIndex
 
 		var slot = _slots[mesh];
 		var corners = new List<Vector3>();
+		var same = DestructionMath.IsIdentity( tx );
 		foreach ( var index in faces )
 		{
 			var face = mesh.FaceHandleFromIndex( index );
@@ -79,13 +80,14 @@ public sealed class DestructionFaceIndex
 			var centre = Vector3.Zero;
 			foreach ( var vert in mesh.GetFaceVertices( face ) )
 			{
-				var w = tx.PointToWorld( mesh.GetVertexPosition( vert ) );
+				var w = mesh.GetVertexPosition( vert );
+				if ( !same ) w = DestructionMath.ToWorld( tx, w );
 				corners.Add( w );
 				centre += w;
 			}
 			centre /= corners.Count;
 			var radius = 0f;
-			foreach ( var c in corners ) radius = MathF.Max( radius, c.Distance( centre ) );
+			foreach ( var c in corners ) radius = MathF.Max( radius, (c - centre).Length );
 			Add( slot, index, centre, radius );
 		}
 	}
@@ -143,7 +145,7 @@ public sealed class DestructionFaceIndex
 	{
 		var slot = Slot( mesh, tx );
 		var bounds = _bounds[slot];
-		if ( index * 4 + 3 < bounds.Count && bounds[index * 4 + 3] >= 0f && !not.Contains( index ) && Middle( mesh, index ).Distance( middle ) < 0.05f ) return index;
+		if ( index * 4 + 3 < bounds.Count && bounds[index * 4 + 3] >= 0f && !not.Contains( index ) && (Middle( mesh, index ) - middle).Length < 0.05f ) return index;
 
 		var near = new List<int>();
 		Near( mesh, tx, middle, 0f, near );
@@ -151,7 +153,7 @@ public sealed class DestructionFaceIndex
 		var nearest = 0.05f;
 		foreach ( var i in near )
 		{
-			var distance = Middle( mesh, i ).Distance( middle );
+			var distance = (Middle( mesh, i ) - middle).Length;
 			if ( distance >= nearest || not.Contains( i ) ) continue;
 			nearest = distance;
 			result = i;
@@ -201,6 +203,6 @@ public sealed class DestructionFaceIndex
 	{
 		var r = bounds[index * 4 + 3];
 		if ( r < 0f ) return false;
-		return new Vector3( bounds[index * 4], bounds[index * 4 + 1], bounds[index * 4 + 2] ).Distance( centre ) <= radius + r + 0.5f;
+		return (new Vector3( bounds[index * 4], bounds[index * 4 + 1], bounds[index * 4 + 2] ) - centre).Length <= radius + r + 0.5f;
 	}
 }

@@ -34,9 +34,9 @@ public sealed class DestructionCompiledMap
 	/// Tag on a piece that has fallen out of the map. The engine calls anything with a mesh part of the world, but these
 	/// aren't any more: they lie somewhere else on every machine.
 	/// </summary>
-	public const string Fallen = "destruction_fallen";
+	public static readonly string Fallen = "destruction_fallen";
 
-	public const string PieceName = "destruction piece ";
+	public static readonly string PieceName = "destruction piece ";
 
 	readonly Scene _scene;
 	readonly DestructionFaceIndex _index;
@@ -89,11 +89,6 @@ public sealed class DestructionCompiledMap
 	// The middle of each triangle of a fragment, worked out when first needed
 	readonly List<Vector3[]> _middles = new();
 
-	/// <summary>
-	/// Goes up when objects impact effects can be parented to come or go.
-	/// </summary>
-	public int Version;
-
 	public DestructionCompiledMap( Scene scene, DestructionFaceIndex index )
 	{
 		_scene = scene;
@@ -132,7 +127,29 @@ public sealed class DestructionCompiledMap
 	public bool IsWhole( GameObject go )
 	{
 		if ( !go.IsValid() || Count == 0 ) return false;
-		return CollisionObjects().Contains( go );
+		return _collision.Contains( go );
+	}
+
+	readonly HashSet<GameObject> _collision = new();
+	readonly Dictionary<PhysicsShape, int> _blockOf = new();
+
+	/// <summary>
+	/// How far a ray that starts inside one of the map's solid blocks goes before it's out of it, or -1 if that
+	/// isn't one of them.
+	/// </summary>
+	public float ThroughBlock( PhysicsShape shape, Vector3 from, Vector3 way )
+	{
+		int b;
+		if ( shape is null || !_blockOf.TryGetValue( shape, out b ) ) return -1f;
+		var nearest = DestructionMath.Huge;
+		foreach ( var p in Planes( b ) )
+		{
+			var along = p.x * way.x + p.y * way.y + p.z * way.z;
+			if ( along <= 0.0001f ) continue;
+			var d = (p.w - (p.x * from.x + p.y * from.y + p.z * from.z)) / along;
+			if ( d < nearest ) nearest = d;
+		}
+		return nearest < DestructionMath.Huge ? MathF.Max( nearest, 0f ) : -1f;
 	}
 
 	/// <summary>
@@ -159,9 +176,11 @@ public sealed class DestructionCompiledMap
 		_shapes.Clear(); _corners.Clear(); _indices.Clear(); _original.Clear(); _unread.Clear();
 		_blocks.Clear(); _blockGone.Clear(); _blockBounds.Clear(); _blockTriangles.Clear(); _blockPlanes.Clear(); _blockFragments.Clear();
 		_blockCells.Clear(); _wideBlocks.Clear(); _nearBlocks = null;
+		_collision.Clear(); _blockOf.Clear();
 
 		foreach ( var go in CollisionObjects() )
 		{
+			_collision.Add( go );
 			var body = go.GetComponent<PhysicsCollider>().KeyframeBody;
 			if ( body is null ) continue;
 			foreach ( var shape in body.Shapes )
@@ -177,6 +196,7 @@ public sealed class DestructionCompiledMap
 					for ( int k = 0; k < triangles.Length; k++ ) triangles[k] = corners[(int)indices[k]];
 					var bounds = BBox.FromPoints( corners );
 					File( _blockCells, _wideBlocks, _blocks.Count, bounds );
+					_blockOf[shape] = _blocks.Count;
 					_blocks.Add( shape );
 					_blockGone.Add( false );
 					_blockBounds.Add( bounds );
@@ -294,7 +314,7 @@ public sealed class DestructionCompiledMap
 	{
 		var result = new List<int>();
 		foreach ( var i in wide )
-			if ( bounds[i].Overlaps( box ) ) result.Add( i );
+			if ( DestructionMath.Overlaps( bounds[i], box ) ) result.Add( i );
 
 		var x1 = Cell( box.Maxs.x ); var y1 = Cell( box.Maxs.y ); var z1 = Cell( box.Maxs.z );
 		for ( int x = Cell( box.Mins.x ); x <= x1; x++ )
@@ -304,7 +324,7 @@ public sealed class DestructionCompiledMap
 					var key = DestructionFaceIndex.CellKey( x, y, z );
 					if ( !cells.ContainsKey( key ) ) continue;
 					foreach ( var i in cells[key] )
-						if ( bounds[i].Overlaps( box ) && !result.Contains( i ) ) result.Add( i );
+						if ( DestructionMath.Overlaps( bounds[i], box ) && !result.Contains( i ) ) result.Add( i );
 				}
 		result.Sort();
 		return result;
@@ -439,13 +459,13 @@ public sealed class DestructionCompiledMap
 	{
 		if ( _blockFragments[b] is not null ) return _blockFragments[b];
 
-		var box = _blockBounds[b].Grow( 1f );
+		var box = DestructionMath.Grow( _blockBounds[b], 1f );
 		var result = new List<int>();
 		foreach ( var i in Overlapping( _fragmentCells, _wideFragments, _bounds, box ) )
 		{
 			foreach ( var middle in Middles( i ) )
 			{
-				if ( !box.Contains( middle ) ) continue;
+				if ( !DestructionMath.Contains( box, middle ) ) continue;
 				result.Add( i );
 				break;
 			}
@@ -481,14 +501,14 @@ public sealed class DestructionCompiledMap
 		if ( _blocks.Count == 0 ) return false;
 
 		// Asked a lot around one hole, so keep the blocks there at hand
-		if ( _nearBlocks is null || !_nearBox.Contains( point ) )
+		if ( _nearBlocks is null || !DestructionMath.Contains( _nearBox, point ) )
 		{
 			_nearBox = Around( point, 96f );
 			_nearBlocks = Overlapping( _blockCells, _wideBlocks, _blockBounds, _nearBox );
 		}
 		foreach ( var b in _nearBlocks )
 		{
-			if ( !_blockBounds[b].Contains( point ) ) continue;
+			if ( !DestructionMath.Contains( _blockBounds[b], point ) ) continue;
 			var inside = true;
 			foreach ( var p in Planes( b ) )
 				if ( p.x * point.x + p.y * point.y + p.z * point.z > p.w ) { inside = false; break; }
@@ -512,10 +532,10 @@ public sealed class DestructionCompiledMap
 		var planes = new List<Vector4>();
 		for ( int k = 0; k + 2 < triangles.Length; k += 3 )
 		{
-			var normal = Vector3.Cross( triangles[k + 1] - triangles[k], triangles[k + 2] - triangles[k] ).Normal;
+			var normal = DestructionMath.Cross( triangles[k + 1] - triangles[k], triangles[k + 2] - triangles[k] ).Normal;
 			if ( normal.Length < 0.5f ) continue;
-			if ( Vector3.Dot( normal, middle - triangles[k] ) > 0f ) normal = -normal;
-			planes.Add( new Vector4( normal, Vector3.Dot( normal, triangles[k] ) ) );
+			if ( DestructionMath.Dot( normal, middle - triangles[k] ) > 0f ) normal = -normal;
+			planes.Add( DestructionMath.V4( normal, DestructionMath.Dot( normal, triangles[k] ) ) );
 		}
 		_blockPlanes[b] = planes.ToArray();
 		return _blockPlanes[b];
@@ -528,12 +548,12 @@ public sealed class DestructionCompiledMap
 	public bool IsDrawn( Vector3 point, Vector3 facing )
 	{
 		RealTimeSince timer = 0;
-		if ( Count == 0 || !Read( timer, float.MaxValue ) ) return true;
+		if ( Count == 0 || !Read( timer, DestructionMath.Huge ) ) return true;
 
 		var faces = new List<int>();
 		foreach ( var i in Overlapping( _fragmentCells, _wideFragments, _bounds, Around( point, 1f ) ) )
 		{
-			if ( _state[i] == Shown || !Build( i, timer, float.MaxValue ) || _state[i] != Built ) continue;
+			if ( _state[i] == Shown || !Build( i, timer, DestructionMath.Huge ) || _state[i] != Built ) continue;
 			var mesh = _meshes[i];
 			faces.Clear();
 			_index.Near( mesh, Transform.Zero, point, 1f, faces );
@@ -543,9 +563,9 @@ public sealed class DestructionCompiledMap
 				var a = mesh.GetVertexPosition( corners[0] );
 				var b = mesh.GetVertexPosition( corners[1] );
 				var c = mesh.GetVertexPosition( corners[2] );
-				var n = Vector3.Cross( b - a, c - a ).Normal;
-				if ( Vector3.Dot( n, facing ) < 0.3f || MathF.Abs( Vector3.Dot( point - a, n ) ) > 1f ) continue;
-				if ( Vector3.Dot( Vector3.Cross( b - a, point - a ), n ) >= -0.1f && Vector3.Dot( Vector3.Cross( c - b, point - b ), n ) >= -0.1f && Vector3.Dot( Vector3.Cross( a - c, point - c ), n ) >= -0.1f ) return true;
+				var n = DestructionMath.Cross( b - a, c - a ).Normal;
+				if ( DestructionMath.Dot( n, facing ) < 0.3f || MathF.Abs( DestructionMath.Dot( point - a, n ) ) > 1f ) continue;
+				if ( DestructionMath.Dot( DestructionMath.Cross( b - a, point - a ), n ) >= -0.1f && DestructionMath.Dot( DestructionMath.Cross( c - b, point - b ), n ) >= -0.1f && DestructionMath.Dot( DestructionMath.Cross( a - c, point - c ), n ) >= -0.1f ) return true;
 			}
 		}
 		return false;
@@ -581,13 +601,13 @@ public sealed class DestructionCompiledMap
 	public void MakePieces( string names )
 	{
 		RealTimeSince timer = 0;
-		if ( Count == 0 || !Read( timer, float.MaxValue ) ) return;
+		if ( Count == 0 || !Read( timer, DestructionMath.Huge ) ) return;
 
-		var wanted = new HashSet<string>( names.Split( '\n' ) );
+		var wanted = new HashSet<string>( DestructionMath.Split( names, '\n' ) );
 		var pieces = new List<int>();
 		var blocks = new List<int>();
 		for ( int i = 0; i < _names.Count; i++ )
-			if ( wanted.Contains( _names[i] ) && Build( i, timer, float.MaxValue ) ) pieces.Add( i );
+			if ( wanted.Contains( _names[i] ) && Build( i, timer, DestructionMath.Huge ) ) pieces.Add( i );
 		for ( int b = 0; b < _blocks.Count; b++ )
 			if ( wanted.Contains( $"{BlockName}{b}" ) ) blocks.Add( b );
 		Swap( pieces, blocks );
@@ -626,7 +646,6 @@ public sealed class DestructionCompiledMap
 			_changedShapes.Add( s );
 		}
 		UpdateCollision();
-		Version++;
 	}
 
 	/// <summary>
@@ -641,6 +660,7 @@ public sealed class DestructionCompiledMap
 
 		var b = 0;
 		var s = 0;
+		_blockOf.Clear();
 		foreach ( var go in CollisionObjects() )
 		{
 			var collider = go.GetComponent<PhysicsCollider>();
@@ -649,7 +669,7 @@ public sealed class DestructionCompiledMap
 			if ( collider.KeyframeBody is null ) continue;
 			foreach ( var shape in collider.KeyframeBody.Shapes )
 			{
-				if ( shape.IsHullShape && b < _blocks.Count ) { _blocks[b] = shape; _blockGone[b] = false; b++; }
+				if ( shape.IsHullShape && b < _blocks.Count ) { _blocks[b] = shape; _blockOf[shape] = b; _blockGone[b] = false; b++; }
 				else if ( shape.IsMeshShape && s < _shapes.Count ) { _shapes[s] = shape; s++; }
 			}
 		}
@@ -735,13 +755,13 @@ public sealed class DestructionCompiledMap
 				var index = int.Parse( face.ToString() );
 				if ( index < 0 ) continue;
 				var middle = (a + b + c) / 3f;
-				_index.Add( _buildSlot, index, middle, MathF.Max( a.Distance( middle ), MathF.Max( b.Distance( middle ), c.Distance( middle ) ) ) );
+				_index.Add( _buildSlot, index, middle, MathF.Max( (a - middle).Length, MathF.Max( (b - middle).Length, (c - middle).Length ) ) );
 				if ( _buildMaterial is not null ) _buildMesh.SetFaceMaterial( face, _buildMaterial );
 
 				var coords = new List<Vector2>();
 				if ( _buildOld )
 				{
-					var normal = Vector3.Cross( b - a, c - a ).Normal;
+					var normal = DestructionMath.Cross( b - a, c - a ).Normal;
 					coords.Add( WorldTextureCoord( a, normal ) * _buildScale );
 					coords.Add( WorldTextureCoord( b, normal ) * _buildScale );
 					coords.Add( WorldTextureCoord( c, normal ) * _buildScale );
@@ -820,13 +840,12 @@ public sealed class DestructionCompiledMap
 		_hiding.AddRange( swapped );
 		_hideIn = FramesToDraw;
 		UpdateCollision();
-		Version++;
 	}
 
 	/// <summary>
 	/// How many frames it can take before something with a new model is drawn (2 or 3 were seen).
 	/// </summary>
-	public const int FramesToDraw = 4;
+	public static readonly int FramesToDraw = 4;
 	readonly List<int> _hiding = new();
 	int _hideIn;
 
@@ -854,8 +873,19 @@ public sealed class DestructionCompiledMap
 		var normal = original.GetTexture( "g_tNormal" );
 		if ( color is not null ) lit.Set( "g_tColor", color );
 		if ( normal is not null ) lit.Set( "g_tNormal", normal );
+		Matte( lit );
 		_litMaterials[original.Name] = lit;
 		return lit;
+	}
+
+	/// <summary>
+	/// Make a copy of the default material rough and not metal. As it comes it's smooth and a quarter metal, which
+	/// on a wall looks wet, and in a bullet hole like chrome.
+	/// </summary>
+	public static void Matte( Material material )
+	{
+		material.Set( "g_flRoughness", 0.9f );
+		material.Set( "g_flMetalness", 0f );
 	}
 
 	/// <summary>
@@ -887,7 +917,7 @@ public sealed class DestructionCompiledMap
 			var a = _buildVertices[(int)_buildIndices[start + t * 3] + first].Position;
 			var b = _buildVertices[(int)_buildIndices[start + t * 3 + 1] + first].Position;
 			var c = _buildVertices[(int)_buildIndices[start + t * 3 + 2] + first].Position;
-			var normal = Vector3.Cross( b - a, c - a ).Normal;
+			var normal = DestructionMath.Cross( b - a, c - a ).Normal;
 			if ( IsInBlock( (a + b + c) / 3f - normal * 0.5f ) ) return true;
 		}
 		return false;

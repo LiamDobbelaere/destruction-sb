@@ -181,7 +181,7 @@ public static class DestructionPolygon
 	/// <summary>
 	/// Smaller pieces than this are dropped as slivers.
 	/// </summary>
-	public const float MinArea = 0.002f;
+	public static readonly float MinArea = 0.002f;
 
 	/// <summary>
 	/// The part of a polygon inside an axis-aligned box.

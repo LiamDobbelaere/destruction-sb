@@ -41,6 +41,8 @@ public sealed class DestructionGrid
 	SceneTrace _trace;
 	Vector3 _origin;
 	public float Cell;
+	/// <summary>Knows the map's solid blocks, if it has any.</summary>
+	public DestructionCompiledMap Map;
 
 	public DestructionGrid()
 	{
@@ -108,17 +110,33 @@ public sealed class DestructionGrid
 			var at = 0f;
 			for ( int i = 0; i < 128 && at < length; i++ )
 			{
-				var tr = pass == 0 ? _trace.Ray( start + way * at, start + way * length ).Run() : _trace.Ray( start + way * (length - at), start ).Run();
+				var from = pass == 0 ? start + way * at : start + way * (length - at);
+				var tr = pass == 0 ? Trace( from, start + way * length ) : Trace( from, start );
 				if ( !tr.Hit ) break;
 
-				// Solid blocks are full all the way through
-				if ( !tr.StartedSolid ) at += tr.Distance;
+				// Solid blocks are full all the way through. How far that is comes from the block itself: finding out
+				// by trying again a cell further on, and again, was most of the work on a map made of blocks.
+				var through = 0f;
+				if ( tr.StartedSolid )
+				{
+					through = Map is null ? -1f : Map.ThroughBlock( tr.Shape, from, pass == 0 ? way : -way );
+					if ( through < 0f ) through = Cell;
+				}
+				else at += tr.Distance;
+
 				var k = (int)((pass == 0 ? at : length - at) / Cell);
-				if ( k >= 0 && k < Size && _cells[first + step * k] <= Unknown ) _cells[first + step * k] = Full;
-				at += tr.StartedSolid ? Cell : 0.2f;
+				var last = (int)((pass == 0 ? at + through : length - at - through) / Cell);
+				var lo = Math.Max( Math.Min( k, last ), 0 );
+				var hi = Math.Min( Math.Max( k, last ), Size - 1 );
+				for ( int c = lo; c <= hi; c++ )
+					if ( _cells[first + step * c] <= Unknown ) _cells[first + step * c] = Full;
+				at += through + 0.2f;
 			}
 		}
 	}
+
+	/// <summary>(A method that traces can't be compiled, so it's only this one.)</summary>
+	SceneTraceResult Trace( Vector3 from, Vector3 to ) => _trace.Ray( from, to ).Run();
 
 	// The cuts: for each, the planes of its flat side and its four edges (facing out), and which ones are near a cell
 	readonly List<Vector3> _cutSides = new();
@@ -133,33 +151,33 @@ public sealed class DestructionGrid
 		var middle = (a0 + a1 + b0 + b1) * 0.25f;
 		var half = Cell * Size * 0.5f;
 		var away = middle - _origin - new Vector3( half, half, half );
-		var reach = half + MathF.Max( a0.Distance( b1 ), a1.Distance( b0 ) );
+		var reach = half + MathF.Max( (a0 - b1).Length, (a1 - b0).Length );
 		if ( MathF.Abs( away.x ) > reach || MathF.Abs( away.y ) > reach || MathF.Abs( away.z ) > reach ) return;
 
-		var n = Vector3.Cross( a1 - a0 + b1 - b0, b0 - a0 + b1 - a1 ).Normal;
+		var n = DestructionMath.Cross( a1 - a0 + b1 - b0, b0 - a0 + b1 - a1 ).Normal;
 		if ( n.Length < 0.5f ) return;
 
 		var number = _cutSides.Count / 5;
 		_cutSides.Add( n );
-		_cutEnds.Add( Vector3.Dot( n, middle ) );
+		_cutEnds.Add( DestructionMath.Dot( n, middle ) );
 		var ring = new Vector3[] { a0, a1, b1, b0 };
 		for ( int i = 0; i < 4; i++ )
 		{
-			var side = Vector3.Cross( n, ring[(i + 1) % 4] - ring[i] ).Normal;
-			if ( Vector3.Dot( side, ring[i] - middle ) < 0f ) side = -side;
+			var side = DestructionMath.Cross( n, ring[(i + 1) % 4] - ring[i] ).Normal;
+			if ( DestructionMath.Dot( side, ring[i] - middle ) < 0f ) side = -side;
 			_cutSides.Add( side );
 			// (A little over, so there's no way between one and the next)
-			_cutEnds.Add( Vector3.Dot( side, ring[i] ) + 1f );
+			_cutEnds.Add( DestructionMath.Dot( side, ring[i] ) + 1f );
 		}
 
 		// Every cell a step through it could start or end in
 		var along = (a1 - a0 + b1 - b0).Normal;
-		var across = Vector3.Cross( n, along );
+		var across = DestructionMath.Cross( n, along );
 		var from = Vector2.Zero;
 		var to = Vector2.Zero;
 		foreach ( var p in ring )
 		{
-			var at = new Vector2( Vector3.Dot( p - middle, along ), Vector3.Dot( p - middle, across ) );
+			var at = new Vector2( DestructionMath.Dot( p - middle, along ), DestructionMath.Dot( p - middle, across ) );
 			from = Vector2.Min( from, at );
 			to = Vector2.Max( to, at );
 		}
@@ -190,12 +208,12 @@ public sealed class DestructionGrid
 		foreach ( var number in cuts )
 		{
 			var i = number * 5;
-			var f = Vector3.Dot( _cutSides[i], from ) - _cutEnds[i];
-			var t = Vector3.Dot( _cutSides[i], to ) - _cutEnds[i];
+			var f = DestructionMath.Dot( _cutSides[i], from ) - _cutEnds[i];
+			var t = DestructionMath.Dot( _cutSides[i], to ) - _cutEnds[i];
 			if ( (f > 0f) == (t > 0f) ) continue;
 			var p = from + (to - from) * (f / (f - t));
-			if ( Vector3.Dot( _cutSides[i + 1], p ) <= _cutEnds[i + 1] && Vector3.Dot( _cutSides[i + 2], p ) <= _cutEnds[i + 2]
-				&& Vector3.Dot( _cutSides[i + 3], p ) <= _cutEnds[i + 3] && Vector3.Dot( _cutSides[i + 4], p ) <= _cutEnds[i + 4] ) return true;
+			if ( DestructionMath.Dot( _cutSides[i + 1], p ) <= _cutEnds[i + 1] && DestructionMath.Dot( _cutSides[i + 2], p ) <= _cutEnds[i + 2]
+				&& DestructionMath.Dot( _cutSides[i + 3], p ) <= _cutEnds[i + 3] && DestructionMath.Dot( _cutSides[i + 4], p ) <= _cutEnds[i + 4] ) return true;
 		}
 		return false;
 	}
@@ -227,11 +245,11 @@ public sealed class DestructionGrid
 		anySide |= _cutsNear.Count == 0;
 		if ( IsFull( cell ) && (anySide || !IsCut( cell, point, cell, Middle( cell ) )) ) return cell;
 		var result = -1;
-		var nearest = float.MaxValue;
+		var nearest = DestructionMath.Huge;
 		foreach ( var step in _around )
 		{
 			if ( !IsFull( cell + step ) ) continue;
-			var distance = Middle( cell + step ).Distance( point );
+			var distance = (Middle( cell + step ) - point).Length;
 			if ( distance >= nearest ) continue;
 			if ( !anySide && IsCut( cell, point, cell + step, Middle( cell + step ) ) ) continue;
 			nearest = distance;
@@ -270,7 +288,8 @@ public sealed class DestructionGrid
 		{
 			for ( ; _frontAt < _front.Count; _frontAt++ )
 			{
-				if ( _frontAt % 8 == 7 && timer * 1000f > budgetMs ) return false;
+				// (After every cell: finding out what's around one can take a hundred traces)
+				if ( timer * 1000f > budgetMs ) return false;
 				var cell = _front[_frontAt];
 				var x = cell % Size;
 				var y = cell / Size % Size;
