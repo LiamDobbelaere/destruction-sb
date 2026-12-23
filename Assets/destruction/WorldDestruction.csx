@@ -70,6 +70,11 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	readonly Queue<Vector4> _pendingB = new();
 	readonly Queue<int> _pendingSeeds = new();
 	int _nextId = 1;
+
+	/// <summary>
+	/// Turns pieces of a compiled map back into editable meshes as they're hit. Does nothing on other maps.
+	/// </summary>
+	DestructionCompiledMap _compiled;
 	int _applied;
 
 	/// <summary>
@@ -87,6 +92,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	public WorldDestruction( Scene scene ) : base( scene )
 	{
 		_systems.Add( this );
+		_compiled = new DestructionCompiledMap( scene );
 		Listen( GameObjectSystem.Stage.StartUpdate, 0, ProcessQueue, "WorldDestruction" );
 	}
 
@@ -128,6 +134,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		system._enabled = enabled;
 		Log.Info( $"WorldDestruction: {(enabled ? "on" : "off")}" );
+		if ( enabled && system._compiled.Count == 0 && !system.Scene.GetAllComponents<MeshComponent>().Any( mc => mc.Tags.Has( "world" ) ) )
+			Log.Warning( "WorldDestruction: this map has nothing that can be destroyed" );
 	}
 
 	/// <summary>
@@ -173,8 +181,10 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			if ( channel is null || !channel.IsActive ) continue;
 			using ( Rpc.FilterInclude( channel ) )
 			{
+				// Even the ones without a hole: the snapshot has their originals hidden already
+				MakePieces( _compiled.PieceNames() );
 				foreach ( var entry in _originals )
-					if ( entry.Key.IsValid() ) SetMesh( entry.Key.GameObject.Id, Json.Serialize( entry.Key.Mesh ) );
+					if ( entry.Key.IsValid() ) SetMesh( MeshKey( entry.Key ), Json.Serialize( entry.Key.Mesh ) );
 			}
 		}
 		_joined.Clear();
@@ -233,8 +243,9 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		foreach ( var entry in _originals )
 		{
-			if ( entry.Key.IsValid() ) SetMesh( entry.Key.GameObject.Id, entry.Value );
+			if ( entry.Key.IsValid() && !IsPiece( entry.Key ) ) SetMesh( MeshKey( entry.Key ), entry.Value );
 		}
+		RestoreCompiled();
 		_originals.Clear();
 		_baseFaces.Clear();
 		_holePosition.Clear(); _holeNormal.Clear(); _holeRadius.Clear(); _holeDepth.Clear(); _holeThickness.Clear(); _holeSeed.Clear();
@@ -244,20 +255,48 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// Replace a map mesh: with the map's own for a cleanup, or the host's for someone who just joined.
 	/// </summary>
 	[Rpc.Broadcast( NetFlags.HostOnly )]
-	static void SetMesh( Guid gameObjectId, string json )
+	static void SetMesh( string key, string json )
 	{
 		var system = GetCurrent();
 		if ( system is null ) return;
 
+		if ( key.StartsWith( DestructionCompiledMap.PieceName ) )
+		{
+			var piece = system._compiled.Piece( key );
+			if ( piece is null ) return;
+			piece.Mesh = Json.Deserialize<PolygonMesh>( json );
+			Refresh( piece );
+			return;
+		}
+
 		// (Scripts can't look objects up by id, so search.)
 		foreach ( var mc in system.Scene.GetAllComponents<MeshComponent>() )
 		{
-			if ( mc.GameObject.Id != gameObjectId ) continue;
+			if ( mc.GameObject.Id.ToString() != key ) continue;
 			mc.Mesh = Json.Deserialize<PolygonMesh>( json );
 			Refresh( mc );
 			return;
 		}
 	}
+
+	/// <summary>
+	/// Have the same pieces of a compiled map as the host, for someone who just joined.
+	/// </summary>
+	[Rpc.Broadcast( NetFlags.HostOnly )]
+	static void MakePieces( string names ) => GetCurrent()?._compiled.MakePieces( names );
+
+	/// <summary>
+	/// Put a compiled map back to its original models, on every machine.
+	/// </summary>
+	[Rpc.Broadcast( NetFlags.HostOnly )]
+	static void RestoreCompiled() => GetCurrent()?._compiled.Restore();
+
+	static bool IsPiece( MeshComponent mc ) => mc.GameObject.Name.StartsWith( DestructionCompiledMap.PieceName );
+
+	/// <summary>
+	/// What a map mesh is called on every machine: its object's id, or a compiled map's piece's name.
+	/// </summary>
+	static string MeshKey( MeshComponent mc ) => IsPiece( mc ) ? mc.GameObject.Name : mc.GameObject.Id.ToString();
 
 	/// <summary>
 	/// Debugging: every machine logs a summary of the world's meshes. The numbers should match between host
@@ -306,13 +345,17 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			}
 		}
 
-		ExpireDebris();
+		UpdateDebris();
 		if ( Networking.IsHost ) SyncJoined();
 		if ( _pendingIds.Count == 0 ) return;
 
 		RealTimeSince started = 0;
 		while ( _pendingIds.Count > 0 && started * 1000f < FrameBudgetMs )
 		{
+			// On a compiled map, rebuilding the pieces around a hole can take as long as the hole. Then the hole
+			// waits a frame.
+			if ( PrepareNext() ) break;
+
 			var kind = _pendingKinds.Dequeue();
 			var id = _pendingIds.Dequeue();
 			var a = _pendingA.Dequeue();
@@ -330,6 +373,18 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 				Log.Warning( $"WorldDestruction: {(kind == KindHole ? "bullet hole" : "blast")} {id} failed: {e.Message}" );
 			}
 		}
+	}
+
+	/// <summary>
+	/// Make the map around the next queued hole editable. True if there was anything to do.
+	/// </summary>
+	bool PrepareNext()
+	{
+		var a = _pendingA.Peek();
+		var b = _pendingB.Peek();
+		var position = new Vector3( a.x, a.y, a.z );
+		if ( _pendingKinds.Peek() == KindBlast ) return _compiled.Prepare( position, a.w * 1.7f + 1f, FrameBudgetMs );
+		return _compiled.Prepare( position - new Vector3( b.x, b.y, b.z ) * MathF.Abs( b.w ) * 0.5f, a.w * 1.2f + MathF.Abs( b.w ) * 0.5f + 2f, FrameBudgetMs );
 	}
 
 	/// <summary>
@@ -410,6 +465,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		var cutterWorld = new Transform( position, rotation );
 		var reach = shape.OuterRadius + 1f;
 
+		_compiled.Prepare( position, reach + radius * 0.5f );
+
 		// Anything here to cut? That's also the mesh the lining goes in if nothing better turns up.
 		var fallback = FirstMapMesh( position, reach );
 		if ( fallback is null )
@@ -421,7 +478,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		// 1. Plan the lining: which corners of the blast shape are inside the world, and where its edges meet
 		// the surface. Asked before cutting - the hole would let the traces through. Every machine asks the
 		// same world the same questions, so they all get the same answer.
-		var test = new DestructionInsideTest { Scene = Scene, RayLength = MathF.Max( radius * 3f, 96f ) };
+		var test = new DestructionInsideTest { Scene = Scene, Compiled = _compiled, RayLength = MathF.Max( radius * 3f, 96f ) };
+		_compiled.LookAround( position, reach );
 		var inside = new bool[shape.Points.Length];
 		var anyInside = false;
 		var away = Vector3.Zero;
@@ -491,7 +549,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		{
 			var mc = go.GetComponent<MeshComponent>();
 			if ( !IsMapMesh( mc ) ) continue;
-			if ( first is null || string.CompareOrdinal( mc.GameObject.Id.ToString(), first.GameObject.Id.ToString() ) < 0 ) first = mc;
+			if ( first is null || string.CompareOrdinal( MeshKey( mc ), MeshKey( first ) ) < 0 ) first = mc;
 		}
 		return first;
 	}
@@ -579,6 +637,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			_watched.Clear();
 			foreach ( var mc in Scene.GetAllComponents<MeshComponent>() )
 				if ( mc.Tags.Has( "world" ) && !mc.HideInGame ) _watched.Add( mc.GameObject );
+			_watched.AddRange( _compiled.CollisionObjects() );
 			_seenImpacts.RemoveWhere( go => !go.IsValid() );
 		}
 
@@ -640,15 +699,20 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		// Impact decals sit a little off the surface. Put the hole on the surface itself, or its rim and lining
 		// end up floating in front of the wall.
-		var hit = Scene.Trace.Ray( position + normal * 3f, position - normal * 6f ).WithTag( "world" ).WithoutTags( "clipping" ).Run();
+		var hit = Scene.Trace.Ray( position + normal * 3f, position - normal * 6f ).WithTag( "world" ).WithoutTags( DestructionCompiledMap.NotSolid ).Run();
 		var target = hit.Hit ? hit.GameObject?.GetComponent<MeshComponent>() : null;
-		if ( !target.IsValid() || target.Mesh is null ) return;
+		var whole = hit.Hit && _compiled.IsWhole( hit.GameObject );
+		if ( !whole && (!target.IsValid() || target.Mesh is null) ) return;
 		position = hit.HitPosition;
 		normal = hit.Normal;
 
-		var faces = CountFaces( target.Mesh );
-		if ( !_baseFaces.ContainsKey( target ) ) _baseFaces[target] = faces;
-		if ( faces > _baseFaces[target] + HoleFaceBudget ) return;
+		// (A compiled map's own collision hasn't any holes in it yet, and becomes a piece when this one's made.)
+		if ( !whole )
+		{
+			var faces = CountFaces( target.Mesh );
+			if ( !_baseFaces.ContainsKey( target ) ) _baseFaces[target] = faces;
+			if ( faces > _baseFaces[target] + HoleFaceBudget ) return;
+		}
 
 		var thickness = MeasureThickness( position, normal );
 
@@ -702,7 +766,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		if ( normal.z > 0.5f && test.IsUnderground( position - normal * 2f ) ) return Solid;
 
 		var reach = DestructionInsideTest.MaxSolidThickness;
-		var back = Scene.Trace.Ray( position - normal * reach, position - normal * 0.5f ).WithAnyTags( "world", DestructionInsideTest.GroundTag ).WithoutTags( "clipping" ).Run();
+		var back = Scene.Trace.Ray( position - normal * reach, position - normal * 0.5f ).WithAnyTags( "world", DestructionInsideTest.GroundTag ).WithoutTags( DestructionCompiledMap.NotSolid ).Run();
 		return back.Hit ? MathF.Max( reach - back.Distance, 1f ) : ShellThickness;
 	}
 
@@ -737,7 +801,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		// The mesh that gets the lining: whatever's at the centre, down to the bottom of the pit this may be
 		// digging deeper. If even that's gone, whichever map mesh nearby sorts first, so every machine picks
 		// the same one. Asked before cutting.
-		var hit = Scene.Trace.Ray( position + n * 2f, position - n * (depth + 2f) ).WithTag( "world" ).WithoutTags( "clipping" ).Run();
+		_compiled.Prepare( position - n * depth * 0.5f, radius * 1.2f + depth * 0.5f + 2f );
+		var hit = Scene.Trace.Ray( position + n * 2f, position - n * (depth + 2f) ).WithTag( "world" ).WithoutTags( DestructionCompiledMap.NotSolid ).Run();
 		var target = hit.Hit ? hit.GameObject?.GetComponent<MeshComponent>() : null;
 		if ( !IsMapMesh( target ) ) target = FirstMapMesh( position - n * depth * 0.5f, radius + depth * 0.5f + 2f );
 		if ( target is null ) return;
@@ -750,7 +815,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		{
 			var mid = (hole[i] + hole[(i + 1) % HoleSides]) * 0.5f;
 			var probe = To3D( mid + (mid - centre).Normal * 0.4f, origin, u, v );
-			lined[i] = Scene.Trace.Ray( probe + n * 0.5f, probe - n * 0.5f ).WithTag( "world" ).WithoutTags( "clipping" ).Run().Hit;
+			lined[i] = Scene.Trace.Ray( probe + n * 0.5f, probe - n * 0.5f ).WithTag( "world" ).WithoutTags( DestructionCompiledMap.NotSolid ).Run().Hit;
 		}
 
 		var planMs = timer * 1000f;
@@ -861,7 +926,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		}
 
 		// Bigger holes keep bigger pieces
-		var cell = size <= 12f ? CellSize : size <= 40f ? CellSize * 2f : CellSize * 4f;
+		var cell = size <= 12f ? CellSize : size <= 40f ? CellSize * 2f : size <= 80f ? CellSize * 4f : CellSize * 8f;
 
 		var faces = new List<int>();
 		foreach ( var mc in meshes )
@@ -894,6 +959,9 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		var subjectFrames = new List<Vector3>();
 		var subjectMaps = new List<Vector3[]>();
 		var sections = new List<Vector2[]>();
+		var crossing = new List<Vector4>();
+		var normals = new Vector3[planes.Length];
+		for ( int i = 0; i < planes.Length; i++ ) normals[i] = new Vector3( planes[i].x, planes[i].y, planes[i].z );
 
 		foreach ( var index in faces )
 		{
@@ -909,7 +977,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 			corners.Clear();
 			foreach ( var vert in verts ) corners.Add( tx.PointToWorld( mesh.GetVertexPosition( vert ) ) );
-			var where = Classify( planes, corners );
+			var where = Classify( planes, normals, corners, crossing );
 			if ( where < 0 ) continue;
 			_statTested++;
 
@@ -960,7 +1028,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			for ( int s = 0; s < subjects.Count; s++ )
 			{
 				var poly = subjects[s];
-				var section = CrossSection( planes, subjectFrames[s * 3], subjectFrames[s * 3 + 1], subjectFrames[s * 3 + 2], DestructionPolygon.Min( poly ) - 1f, DestructionPolygon.Max( poly ) + 1f );
+				var section = CrossSection( crossing, subjectFrames[s * 3], subjectFrames[s * 3 + 1], subjectFrames[s * 3 + 2], DestructionPolygon.Min( poly ) - 1f, DestructionPolygon.Max( poly ) + 1f );
 				if ( section.Length < 3 || DestructionPolygon.Area2( section ) < DestructionPolygon.MinArea || !DestructionPolygon.Overlaps( poly, section ) ) section = null;
 				sections.Add( section );
 				hit |= section is not null;
@@ -1007,24 +1075,40 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// <summary>
 	/// Where a polygon is: -1 wholly outside one of the volume's planes, 1 wholly inside all of them, 0 across
 	/// the surface. Most faces near a hole are outside or inside, which settles them cheaply - clipping a face
-	/// is slow in script.
+	/// is slow in script. <paramref name="crossing"/> gets the planes that aren't wholly past the polygon, the
+	/// only ones that can cut it. A sphere around the polygon settles most planes in one go: a blast has a
+	/// hundred, and testing every corner against each was most of its cost.
 	/// </summary>
-	static int Classify( Vector4[] planes, List<Vector3> corners )
+	static int Classify( Vector4[] planes, Vector3[] normals, List<Vector3> corners, List<Vector4> crossing )
 	{
-		var inside = true;
-		foreach ( var p in planes )
+		crossing.Clear();
+		var middle = Vector3.Zero;
+		foreach ( var c in corners ) middle += c;
+		middle /= corners.Count;
+		var size = 0f;
+		foreach ( var c in corners ) size = MathF.Max( size, c.Distance( middle ) );
+		size += 0.02f;
+
+		for ( int i = 0; i < planes.Length; i++ )
 		{
-			var normal = new Vector3( p.x, p.y, p.z );
+			var normal = normals[i];
+			var w = planes[i].w;
+			var m = Vector3.Dot( normal, middle ) - w;
+			if ( m < -size ) continue;
+			if ( m > size ) return -1;
+
 			var outside = true;
+			var inside = true;
 			foreach ( var c in corners )
 			{
-				var d = Vector3.Dot( normal, c ) - p.w;
+				var d = Vector3.Dot( normal, c ) - w;
 				if ( d <= 0.01f ) outside = false;
 				if ( d > -0.01f ) inside = false;
 			}
 			if ( outside ) return -1;
+			if ( !inside ) crossing.Add( planes[i] );
 		}
-		return inside ? 1 : 0;
+		return crossing.Count == 0 ? 1 : 0;
 	}
 
 	/// <summary>
@@ -1079,7 +1163,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// Where a convex volume meets a plane: a convex polygon in the plane's coordinates, or nothing. Only
 	/// worked out within the box given, which is all that's needed.
 	/// </summary>
-	static Vector2[] CrossSection( Vector4[] planes, Vector3 origin, Vector3 u, Vector3 v, Vector2 min, Vector2 max )
+	static Vector2[] CrossSection( List<Vector4> planes, Vector3 origin, Vector3 u, Vector3 v, Vector2 min, Vector2 max )
 	{
 		var poly = DestructionPolygon.Box( min, max );
 		foreach ( var p in planes )
@@ -1130,8 +1214,15 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		if ( inside.Length < 3 ) return;
 		for ( var x = blockMin.x; x < blockMax.x - 0.01f; x += cell )
 		{
+			// Cells between these are wholly inside the hole. Nothing's left of them, so don't clip them.
+			var left = Span( hole, x );
+			var right = Span( hole, x + cell );
+			var goneFrom = MathF.Max( left.x, right.x );
+			var goneTo = MathF.Min( left.y, right.y );
 			for ( var y = blockMin.y; y < blockMax.y - 0.01f; y += cell )
 			{
+				if ( y >= goneFrom && y + cell <= goneTo ) continue;
+
 				var piece = DestructionPolygon.ClipToBox( inside, new Vector2( x, y ), new Vector2( x + cell, y + cell ) );
 				if ( piece.Length < 3 || DestructionPolygon.Area2( piece ) < DestructionPolygon.MinArea ) continue;
 
@@ -1139,6 +1230,25 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 				else output.Add( piece );
 			}
 		}
+	}
+
+	/// <summary>
+	/// Where a convex polygon starts and ends along the line at this x. Ends before it starts if it misses it.
+	/// </summary>
+	static Vector2 Span( Vector2[] poly, float x )
+	{
+		var from = float.MaxValue;
+		var to = float.MinValue;
+		for ( int i = 0; i < poly.Length; i++ )
+		{
+			var a = poly[i];
+			var b = poly[(i + 1) % poly.Length];
+			if ( (a.x < x) == (b.x < x) ) continue;
+			var y = a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x);
+			from = MathF.Min( from, y );
+			to = MathF.Max( to, y );
+		}
+		return new Vector2( from, to );
 	}
 
 	/// <summary>
@@ -1397,7 +1507,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		var bounds = key.GetBounds();
 		var from = bounds.Center;
 		var reach = bounds.Size.Length * 0.5f + 32f;
-		var tr = Scene.Trace.Ray( from, from + heading * reach ).WithTag( "world" ).WithoutTags( "clipping" ).Run();
+		var tr = Scene.Trace.Ray( from, from + heading * reach ).WithTag( "world" ).WithoutTags( DestructionCompiledMap.NotSolid ).Run();
 		if ( !tr.Hit ) return;
 
 		_nextCrash[key] = Time.Now + 0.4f;
@@ -1615,13 +1725,19 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 	//
 	// Debris: a few chunks of what was hit thrown out of the hole, and dust. Every machine makes its own - it's
-	// only for show, so it doesn't have to match, and isn't networked.
+	// only for show, so it doesn't have to match, and isn't networked. Nor is it in physics: players and props
+	// would trip over it. Each chunk just flies on its own arc, falling and bouncing off the map until it
+	// settles.
 	//
 
 	const int MaxDebris = 64;
 	const float DebrisLife = 6f;
-	readonly Queue<GameObject> _debris = new();
-	readonly Queue<float> _debrisDeath = new();
+	const float DebrisGravity = 800f;
+	readonly List<GameObject> _debris = new();
+	readonly List<float> _debrisDeath = new();
+	readonly List<Vector3> _debrisVelocity = new();
+	readonly List<Vector3> _debrisSpin = new();
+	readonly List<float> _debrisSize = new();
 	Model _chunkModel;
 
 	void SpawnDebris( Vector3 position, Vector3 away, Material material, int count, float size, float speed )
@@ -1649,33 +1765,69 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			renderer.Model = _chunkModel;
 			if ( material is not null ) renderer.MaterialOverride = material;
 			renderer.Tint = new Color( 0.7f, 0.68f, 0.65f );
-
-			// (A ModelCollider gets no shape at this size, and then the chunk floats away.)
-			var collider = go.AddComponent<BoxCollider>();
-			collider.Scale = _chunkModel.Bounds.Size;
-			var body = go.AddComponent<Rigidbody>();
 			go.Enabled = true;
 
-			body.Velocity = direction * speed * Game.Random.Float( 0.5f, 1f );
-			body.AngularVelocity = Vector3.Random * 12f;
-
-			_debris.Enqueue( go );
-			_debrisDeath.Enqueue( Time.Now + DebrisLife * Game.Random.Float( 0.8f, 1.2f ) );
+			_debris.Add( go );
+			_debrisDeath.Add( Time.Now + DebrisLife * Game.Random.Float( 0.8f, 1.2f ) );
+			_debrisVelocity.Add( direction * speed * Game.Random.Float( 0.5f, 1f ) );
+			_debrisSpin.Add( Vector3.Random * 600f );
+			_debrisSize.Add( s );
 		}
 
-		while ( _debris.Count > MaxDebris ) RemoveOldestDebris();
+		while ( _debris.Count > MaxDebris ) RemoveDebris( 0 );
 	}
 
-	void RemoveOldestDebris()
+	void RemoveDebris( int i )
 	{
-		var go = _debris.Dequeue();
-		_debrisDeath.Dequeue();
-		if ( go.IsValid() ) go.Destroy();
+		if ( _debris[i].IsValid() ) _debris[i].Destroy();
+		_debris.RemoveAt( i );
+		_debrisDeath.RemoveAt( i );
+		_debrisVelocity.RemoveAt( i );
+		_debrisSpin.RemoveAt( i );
+		_debrisSize.RemoveAt( i );
 	}
 
-	void ExpireDebris()
+	/// <summary>
+	/// Move the chunks still flying, and take away the ones whose time is up.
+	/// </summary>
+	void UpdateDebris()
 	{
-		while ( _debrisDeath.Count > 0 && _debrisDeath.Peek() < Time.Now ) RemoveOldestDebris();
+		var dt = Time.Delta;
+		for ( int i = _debris.Count - 1; i >= 0; i-- )
+		{
+			var go = _debris[i];
+			if ( !go.IsValid() || _debrisDeath[i] < Time.Now )
+			{
+				RemoveDebris( i );
+				continue;
+			}
+
+			// Settled
+			var velocity = _debrisVelocity[i];
+			if ( velocity == Vector3.Zero ) continue;
+
+			velocity += Vector3.Down * DebrisGravity * dt;
+			var from = go.WorldPosition;
+			var tr = Scene.Trace.Ray( from, from + velocity * dt ).WithAnyTags( "world", DestructionInsideTest.GroundTag ).WithoutTags( DestructionCompiledMap.NotSolid ).Run();
+			if ( tr.Hit )
+			{
+				// Bounce off what it hit, losing most of its speed, until it's too slow to bother
+				go.WorldPosition = tr.HitPosition + tr.Normal * _debrisSize[i] * 0.3f;
+				velocity = (velocity - tr.Normal * Vector3.Dot( velocity, tr.Normal ) * 2f) * 0.3f;
+				if ( velocity.Length < 40f ) velocity = Vector3.Zero;
+			}
+			else
+			{
+				go.WorldPosition = tr.EndPosition;
+			}
+
+			if ( velocity != Vector3.Zero )
+			{
+				var spin = _debrisSpin[i] * dt;
+				go.WorldRotation = go.WorldRotation * Rotation.From( spin.x, spin.y, spin.z );
+			}
+			_debrisVelocity[i] = velocity;
+		}
 	}
 
 	/// <summary>
@@ -1916,6 +2068,11 @@ public sealed class DestructionInsideTest
 	public Scene Scene;
 	public float RayLength = 256f;
 
+	/// <summary>
+	/// The map, if it knows what's solid.
+	/// </summary>
+	public DestructionCompiledMap Compiled;
+
 	static readonly Vector3[] Directions =
 	{
 		Vector3.Up, Vector3.Down, Vector3.Forward, Vector3.Backward, Vector3.Left, Vector3.Right,
@@ -1926,6 +2083,11 @@ public sealed class DestructionInsideTest
 	public bool IsInside( Vector3 point )
 	{
 		if ( IsUnderground( point ) ) return true;
+
+		// With solid blocks there's no guessing which side of a wall is a room. The votes are still needed, to
+		// tell what's been dug out since.
+		var solid = Compiled is not null && Compiled.HasBlocks;
+		if ( solid && !Compiled.IsInBlock( point ) ) return false;
 
 		var votes = 0;
 		var surfaces = new float[Directions.Length];
@@ -1950,6 +2112,7 @@ public sealed class DestructionInsideTest
 		// so a minority is enough. Measured on flatgrass: 84% of points just behind a face pass, 5% of points
 		// just in front of one do.
 		if ( votes < InsideVotes ) return false;
+		if ( solid ) return true;
 
 		// A building's outer walls have no inside faces, so a room looks exactly like a solid block to the
 		// votes above. What gives it away is size: walls and blocks are thin through the point in some
@@ -1983,7 +2146,8 @@ public sealed class DestructionInsideTest
 	public bool IsUnderground( Vector3 point )
 	{
 		var above = Trace( point + Vector3.Up * RayLength, point );
-		if ( !above.Hit || above.Normal.z < 0.5f ) return false;
+		// (However steep: it can be the side of an older crater.)
+		if ( !above.Hit || above.Normal.z < 0.01f ) return false;
 
 		// Anything below - another floor, the terrain - means this is just air under something
 		return !Trace( point, point + Vector3.Down * 8192f ).Hit;
@@ -2002,7 +2166,7 @@ public sealed class DestructionInsideTest
 
 	SceneTraceResult Trace( Vector3 from, Vector3 to )
 	{
-		return Scene.Trace.Ray( from, to ).WithAnyTags( "world", GroundTag ).WithoutTags( "clipping" ).Run();
+		return Scene.Trace.Ray( from, to ).WithAnyTags( "world", GroundTag ).WithoutTags( DestructionCompiledMap.NotSolid ).Run();
 	}
 
 	/// <summary>

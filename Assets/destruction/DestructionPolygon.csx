@@ -101,6 +101,7 @@ public static class DestructionPolygon
 			var a = hole[i];
 			var b = hole[(i + 1) % hole.Length];
 
+			if ( (b - a).Length < 0.001f ) continue;
 			var outside = ClipHalfPlane( rest, a, b, true );
 			if ( outside.Length >= 3 && Area2( outside ) > MinArea ) pieces.Add( outside );
 
@@ -160,6 +161,8 @@ public static class DestructionPolygon
 		{
 			var p = a[i];
 			var edge = a[(i + 1) % a.Length] - p;
+			// Clipping exactly through a corner leaves it twice. An edge with no length separates nothing.
+			if ( edge.Length < 0.001f ) continue;
 			var allRight = true;
 			foreach ( var q in b )
 			{
