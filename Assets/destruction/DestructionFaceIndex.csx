@@ -121,6 +121,39 @@ public sealed class DestructionFaceIndex
 		if ( index * 4 + 3 < bounds.Count ) bounds[index * 4 + 3] = -1f;
 	}
 
+	/// <summary>
+	/// The middle of a face that's been filed.
+	/// </summary>
+	public Vector3 Middle( PolygonMesh mesh, int index )
+	{
+		var bounds = _bounds[_slots[mesh]];
+		return new Vector3( bounds[index * 4], bounds[index * 4 + 1], bounds[index * 4 + 2] );
+	}
+
+	/// <summary>
+	/// The face with its middle at this point, or -1. It had this number on another machine, and mostly does here too:
+	/// not in a mesh that was sent over, which counts its faces again.
+	/// </summary>
+	public int Find( PolygonMesh mesh, Transform tx, int index, Vector3 middle, HashSet<int> not )
+	{
+		var slot = Slot( mesh, tx );
+		var bounds = _bounds[slot];
+		if ( index * 4 + 3 < bounds.Count && bounds[index * 4 + 3] >= 0f && !not.Contains( index ) && Middle( mesh, index ).Distance( middle ) < 0.05f ) return index;
+
+		var near = new List<int>();
+		Near( mesh, tx, middle, 0f, near );
+		var result = -1;
+		var nearest = 0.05f;
+		foreach ( var i in near )
+		{
+			var distance = Middle( mesh, i ).Distance( middle );
+			if ( distance >= nearest || not.Contains( i ) ) continue;
+			nearest = distance;
+			result = i;
+		}
+		return result;
+	}
+
 	public static long CellKey( int x, int y, int z ) => ((long)(x + 32768) << 32) | ((long)(y + 32768) << 16) | (long)(z + 32768);
 
 	/// <summary>

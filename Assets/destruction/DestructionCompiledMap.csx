@@ -333,6 +333,29 @@ public sealed class DestructionCompiledMap
 	}
 
 	/// <summary>
+	/// What of the map reaches into this sphere but isn't an editable piece yet: meshes, in world space, and their
+	/// names. False if the time's up before they're all built: call it again next frame.
+	/// </summary>
+	public bool Whole( Vector3 centre, float reach, float budgetMs, List<PolygonMesh> meshes, List<string> names )
+	{
+		meshes.Clear();
+		names.Clear();
+		if ( Count == 0 ) return true;
+		RealTimeSince timer = 0;
+		if ( !Read( timer, budgetMs ) ) return false;
+		var near = Overlapping( _fragmentCells, _wideFragments, _bounds, Around( centre, reach ) );
+		foreach ( var i in near )
+			if ( !Build( i, timer, budgetMs ) ) return false;
+		foreach ( var i in near )
+		{
+			if ( _state[i] != Built ) continue;
+			meshes.Add( _meshes[i] );
+			names.Add( _names[i] );
+		}
+		return true;
+	}
+
+	/// <summary>
 	/// Build a bit more of the map around these points, for as long as the budget allows. Nearest first, a ring of
 	/// grid cells at a time.
 	/// </summary>

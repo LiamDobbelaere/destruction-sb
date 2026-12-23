@@ -76,8 +76,10 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	const int KindSoil = 2;
 	/// <summary>A blast in a hole that's already there.</summary>
 	const int KindDeeper = 3;
-	/// <summary>A piece of wall with nothing holding it any more: the outline is which.</summary>
+	/// <summary>A thin spot that is all that holds something up: the outline is what to cut out.</summary>
 	const int KindLoose = 4;
+	/// <summary>Something that isn't connected to anything: the outline is which faces it's made of.</summary>
+	const int KindFree = 5;
 	readonly Queue<int> _pendingKinds = new();
 	readonly Queue<int> _pendingIds = new();
 	readonly Queue<Vector4> _pendingA = new();
@@ -282,7 +284,6 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			var depth = thickness <= size * 1.1f ? -thickness : size * (kinds[i] == KindSoil ? 0.45f : 0.6f);
 			Send( kinds[i], _nextId++, new Vector4( points[i], size ), new Vector4( normals[i], depth ), Game.Random.Int( 1, int.MaxValue - 1 ), "" );
 
-			if ( depth < 0f && kinds[i] == KindBlast ) RememberWall( points[i], normals[i], thickness );
 			CheckLoose( points[i], size );
 		}
 	}
@@ -342,25 +343,24 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		var system = GetCurrent();
 		if ( system is null ) return;
 
-		if ( key.StartsWith( DestructionCompiledMap.PieceName ) )
-		{
-			var piece = system._compiled.Piece( key );
-			if ( piece is null ) return;
-			system._index.Forget( piece.Mesh );
-			piece.Mesh = Json.Deserialize<PolygonMesh>( json );
-			system.Refresh( piece );
-			return;
-		}
+		var mc = system.FindMesh( key );
+		if ( !mc.IsValid() ) return;
+		system._index.Forget( mc.Mesh );
+		mc.Mesh = Json.Deserialize<PolygonMesh>( json );
+		system.Refresh( mc );
+	}
+
+	/// <summary>
+	/// The map mesh with this key, made editable if it's a part of a compiled map that wasn't yet.
+	/// </summary>
+	MeshComponent FindMesh( string key )
+	{
+		if ( key.StartsWith( DestructionCompiledMap.PieceName ) ) return _compiled.Piece( key );
 
 		// (Scripts can't look objects up by id, so search.)
-		foreach ( var mc in system.Scene.GetAllComponents<MeshComponent>() )
-		{
-			if ( mc.GameObject.Id.ToString() != key ) continue;
-			system._index.Forget( mc.Mesh );
-			mc.Mesh = Json.Deserialize<PolygonMesh>( json );
-			system.Refresh( mc );
-			return;
-		}
+		foreach ( var mc in Scene.GetAllComponents<MeshComponent>() )
+			if ( mc.GameObject.Id.ToString() == key ) return mc;
+		return null;
 	}
 
 	/// <summary>
@@ -475,7 +475,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			var normal = new Vector3( b.x, b.y, b.z );
 
 			// On a compiled map, the pieces around a hole may still have to be built. Then the hole waits.
-			var reach = kind == KindLoose ? a.w + 4f : kind == KindHole ? a.w * 2f + MathF.Abs( b.w ) + 2f : BlastReach( a.w, b.w );
+			var reach = kind >= KindLoose ? a.w + 4f : kind == KindHole ? a.w * 2f + MathF.Abs( b.w ) + 2f : BlastReach( a.w, b.w );
 			if ( !_compiled.Prepare( position, reach, FrameBudgetMs * 2f ) ) break;
 
 			var id = _pendingIds.Dequeue();
@@ -489,6 +489,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			{
 				if ( kind == KindHole ) PunchHole( HoleVolume( position, a.w, normal, b.w, seed ), position, a.w, normal );
 				else if ( kind == KindLoose ) DropPiece( position, normal, a.w, b.w, outline );
+				else if ( kind == KindFree ) DropFaces( normal, b.w, outline );
 				else StartBlast( id, position, a.w, normal, b.w, kind, seed );
 				_applied++;
 			}
@@ -536,9 +537,9 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		_originals.Clear();
 		_baseFaces.Clear();
 		_recentHoles.Clear();
-		_wallPosition.Clear(); _wallNormal.Clear(); _wallThickness.Clear();
-		_checkPosition.Clear(); _checkRadius.Clear();
-		_looking = false;
+		_checkPosition.Clear(); _checkRadius.Clear(); _checkTries.Clear();
+		_stage = StageNone;
+		_wide = false;
 		_holePosition.Clear(); _holeNormal.Clear(); _holeRadius.Clear(); _holeDepth.Clear(); _holeThickness.Clear(); _holeSeed.Clear();
 	}
 
@@ -2023,11 +2024,13 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	//
 	// Loose pieces. When holes cut a lump of wall off from everything around it, it falls.
 	//
-	// The host looks at the wall from the front, as a grid of what's still there and what isn't, and finds the parts
-	// that don't connect to the edge of the picture. (A bridge narrower than the grid is too thin to hold anything.) It
-	// sends their outlines, and every machine cuts them out like any other hole, so what's left of the wall is lined
-	// where they were attached. What was in the hole becomes a thing of its own that falls. Each machine lets it fall
-	// by itself, like debris, so it doesn't get in anybody's way.
+	// After every hole, the host looks at what's around it in 3D (see DestructionGrid): from the edges of the hole, what
+	// connects to what? If a thin neck is all that holds something up, it's cut through on every machine like any other
+	// hole, so what's left on both sides is lined, and it looks again. What isn't connected to anything is a set of whole
+	// faces, so those are sent by number and place, and every machine takes them out of the map.
+	//
+	// They become a thing of their own that falls. Each machine lets it fall by itself, like debris, so it doesn't get
+	// in anybody's way.
 	//
 
 	const int MaxChunks = 16;
@@ -2040,54 +2043,50 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	readonly List<float> _chunkFree = new();
 	const float PushSpeed = 110f;
 
-	// Host: walls with holes through them, and where to look for loose pieces
-	readonly List<Vector3> _wallPosition = new();
-	readonly List<Vector3> _wallNormal = new();
-	readonly List<float> _wallThickness = new();
+	// Host: where to look for loose pieces, and how often thin necks were cut there already
 	readonly List<Vector3> _checkPosition = new();
 	readonly List<float> _checkRadius = new();
+	readonly List<int> _checkTries = new();
+	const int MostTries = 4;
 
-	// The picture being made: how many cells across, and which have something in them
-	const int LooseCells = 40;
-	bool _looking;
-	Vector3 _lookOrigin;
-	Vector3 _lookU;
-	Vector3 _lookV;
-	Vector3 _lookNormal;
-	float _lookThickness;
-	float _lookCell;
-	int[] _lookGrid;
-	readonly List<MeshComponent> _lookMeshes = new();
-	readonly List<int> _lookMesh = new();
-	readonly List<int> _lookFace = new();
-	int _lookAt;
-
-	void RememberWall( Vector3 position, Vector3 normal, float thickness )
-	{
-		// The first hole in it knows best: later ones may be on its broken edges
-		for ( int i = 0; i < _wallPosition.Count; i++ )
-		{
-			var height = Vector3.Dot( position - _wallPosition[i], _wallNormal[i] );
-			if ( Vector3.Dot( _wallNormal[i], normal ) > 0.7f && height < 4f && height > -_wallThickness[i] - 4f && _wallPosition[i].Distance( position ) < 512f ) return;
-		}
-		_wallPosition.Add( position );
-		_wallNormal.Add( normal );
-		_wallThickness.Add( thickness );
-	}
+	// How far it's got with the first of those
+	const int StageNone = 0;
+	const int StageEdges = 1;
+	const int StageFollow = 2;
+	const int StageTake = 3;
+	int _stage;
+	/// <summary>Is it looking again, with bigger cells, for something too big to follow with small ones?</summary>
+	bool _wide;
+	const float LookBudgetMs = 6f;
 
 	void CheckLoose( Vector3 position, float radius )
 	{
-		if ( _wallPosition.Count == 0 ) return;
-		_looking = false;
+		// (What's been looked at so far has changed)
+		_stage = StageNone;
+		_wide = false;
 
 		// Once is enough for a lot of hits in the same place
-		for ( int i = 0; i < _checkPosition.Count; i++ )
+		for ( int i = _checkPosition.Count - 1; i >= 0; i-- )
 		{
-			if ( _checkPosition[i].Distance( position ) > radius * 0.5f || _checkRadius[i] < radius * 0.8f ) continue;
-			return;
+			if ( _checkPosition[i].Distance( position ) > radius * 0.5f || _checkRadius[i] > radius * 1.25f ) continue;
+			_checkPosition.RemoveAt( i );
+			_checkRadius.RemoveAt( i );
+			_checkTries.RemoveAt( i );
 		}
-		_checkPosition.Add( position );
-		_checkRadius.Add( radius );
+
+		// The last one first: that's where somebody's looking
+		_checkPosition.Insert( 0, position );
+		_checkRadius.Insert( 0, radius );
+		_checkTries.Insert( 0, 0 );
+	}
+
+	void NextCheck()
+	{
+		_checkPosition.RemoveAt( 0 );
+		_checkRadius.RemoveAt( 0 );
+		_checkTries.RemoveAt( 0 );
+		_stage = StageNone;
+		_wide = false;
 	}
 
 	/// <summary>
@@ -2097,215 +2096,231 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	bool FindLoose()
 	{
 		if ( _checkPosition.Count == 0 ) return false;
-		if ( !_looking && !StartLooking( _checkPosition[0], _checkRadius[0] ) )
-		{
-			_checkPosition.RemoveAt( 0 );
-			_checkRadius.RemoveAt( 0 );
-			return true;
-		}
-
 		RealTimeSince timer = 0;
-		var corners = new List<Vector2>();
-		for ( ; _lookAt < _lookFace.Count; _lookAt++ )
+		try
 		{
-			if ( timer * 1000f > 4f ) return true;
-			var mc = _lookMeshes[_lookMesh[_lookAt]];
-			if ( !mc.IsValid() ) continue;
-			var face = mc.Mesh.FaceHandleFromIndex( _lookFace[_lookAt] );
-			if ( mc.Mesh.GetFaceEdges( face ).Length < 3 ) continue;
-
-			corners.Clear();
-			var nearest = float.MinValue;
-			var furthest = float.MaxValue;
-			foreach ( var vert in mc.Mesh.GetFaceVertices( face ) )
-			{
-				var p = mc.WorldTransform.PointToWorld( mc.Mesh.GetVertexPosition( vert ) ) - _lookOrigin;
-				var height = Vector3.Dot( p, _lookNormal );
-				nearest = MathF.Max( nearest, height );
-				furthest = MathF.Min( furthest, height );
-				corners.Add( new Vector2( Vector3.Dot( p, _lookU ), Vector3.Dot( p, _lookV ) ) / _lookCell );
-			}
-			// Part of the wall, and not something that only runs into it
-			if ( nearest > 2f || furthest < -_lookThickness - 2f ) continue;
-			Draw( corners );
+			if ( _stage == StageNone ) StartLooking();
+			if ( _stage == StageEdges ) FindEdges( timer );
+			if ( _stage == StageFollow ) FollowEdges( timer );
+			if ( _stage == StageTake ) SendFree();
 		}
-
-		_looking = false;
-		_checkPosition.RemoveAt( 0 );
-		_checkRadius.RemoveAt( 0 );
-		SendLoose();
+		catch ( Exception e )
+		{
+			Log.Warning( $"WorldDestruction: looking for loose pieces failed at {_stage}: {e.Message}" );
+			NextCheck();
+		}
 		return true;
 	}
 
-	bool StartLooking( Vector3 position, float radius )
+	DestructionGrid _grid;
+	readonly List<MeshComponent> _lookMeshes = new();
+	int _lookAt;
+
+	/// <summary>The middles of the lining around the hole. Whatever came loose has some of it.</summary>
+	readonly List<Vector3> _edges = new();
+	readonly List<int> _edgeMesh = new();
+	readonly List<int> _edgeFace = new();
+	/// <summary>Which of those are nowhere near anything: crumbs.</summary>
+	readonly List<int> _crumbs = new();
+	int _edgeAt;
+	bool _following;
+	/// <summary>Where it started following things.</summary>
+	readonly List<Vector3> _started = new();
+
+	readonly List<PolygonMesh> _wholeMeshes = new();
+	readonly List<string> _wholeKeys = new();
+
+	void StartLooking()
 	{
-		var wall = -1;
-		for ( int i = 0; i < _wallPosition.Count; i++ )
-		{
-			var offset = position - _wallPosition[i];
-			var height = Vector3.Dot( offset, _wallNormal[i] );
-			if ( height > 3f || height < -_wallThickness[i] - 3f || (offset - _wallNormal[i] * height).Length > 512f ) continue;
-			// (Walls can have a thin layer on them that's a wall by itself)
-			if ( wall < 0 || _wallThickness[i] > _wallThickness[wall] ) wall = i;
-		}
-		if ( wall < 0 ) return false;
-
-		_lookNormal = _wallNormal[wall];
-		_lookThickness = _wallThickness[wall];
-		_lookU = FrameU( _lookNormal );
-		_lookV = Vector3.Cross( _lookNormal, _lookU );
-		_lookCell = MathF.Max( radius * 4.5f / LooseCells, 2.5f );
-		_lookOrigin = position - _lookNormal * Vector3.Dot( position - _wallPosition[wall], _lookNormal ) - (_lookU + _lookV) * _lookCell * LooseCells * 0.5f;
-		_lookGrid = new int[LooseCells * LooseCells];
-		_lookMeshes.Clear();
-		_lookMesh.Clear();
-		_lookFace.Clear();
+		var position = _checkPosition[0];
+		_grid ??= new DestructionGrid();
+		_grid.Start( Scene.Trace.WithTag( "world" ).WithoutTags( DestructionCompiledMap.NotSolid ), position, MathF.Max( _checkRadius[0] * 0.08f, 6f ) * (_wide ? 2f : 1f) );
+		_edges.Clear(); _edgeMesh.Clear(); _edgeFace.Clear(); _crumbs.Clear(); _started.Clear();
+		_edgeAt = 0;
+		_following = false;
 		_lookAt = 0;
-
-		var middle = _lookOrigin + (_lookU + _lookV) * _lookCell * LooseCells * 0.5f - _lookNormal * _lookThickness * 0.5f;
-		var reach = _lookCell * LooseCells * 0.71f + _lookThickness * 0.5f;
-		var faces = new List<int>();
-		foreach ( var go in Scene.FindInPhysics( new Sphere( middle, reach ) ) )
+		_lookMeshes.Clear();
+		foreach ( var go in Scene.FindInPhysics( new Sphere( position, _checkRadius[0] * 1.6f + 8f ) ) )
 		{
 			var mc = go.GetComponent<MeshComponent>();
-			if ( !IsMapMesh( mc ) || _lookMeshes.Contains( mc ) ) continue;
+			if ( IsMapMesh( mc ) && !_lookMeshes.Contains( mc ) ) _lookMeshes.Add( mc );
+		}
+		_stage = StageEdges;
+	}
+
+	void FindEdges( RealTimeSince timer )
+	{
+		var faces = new List<int>();
+		for ( ; _lookAt < _lookMeshes.Count; _lookAt++ )
+		{
+			if ( timer * 1000f > LookBudgetMs ) return;
+			var mc = _lookMeshes[_lookAt];
+			if ( !mc.IsValid() ) continue;
 			faces.Clear();
-			_index.Near( mc.Mesh, mc.WorldTransform, middle, reach, faces );
+			_index.Near( mc.Mesh, mc.WorldTransform, _checkPosition[0], _checkRadius[0] * 1.6f + 8f, faces );
 			foreach ( var f in faces )
 			{
-				_lookMesh.Add( _lookMeshes.Count );
-				_lookFace.Add( f );
+				if ( !IsLiningShade( ShadeOf( mc.Mesh, f ) ) ) continue;
+				_edges.Add( _index.Middle( mc.Mesh, f ) );
+				_edgeMesh.Add( _lookAt );
+				_edgeFace.Add( f );
 			}
-			_lookMeshes.Add( mc );
 		}
-		_looking = true;
-		return true;
+		_stage = StageFollow;
+	}
+
+	void FollowEdges( RealTimeSince timer )
+	{
+		var close = _grid.Cell * 8f;
+		while ( timer * 1000f < LookBudgetMs )
+		{
+			if ( !_following )
+			{
+				if ( _edgeAt >= _edges.Count )
+				{
+					SendCrumbs();
+					if ( _wide ) NextCheck();
+					else
+					{
+						_wide = true;
+						_stage = StageNone;
+					}
+					return;
+				}
+				var edge = _edges[_edgeAt];
+				_edgeAt++;
+				var cell = _grid.Near( edge );
+				if ( cell < 0 )
+				{
+					if ( _grid.At( edge ) >= 0 ) _crumbs.Add( _edgeAt - 1 );
+					continue;
+				}
+				// Been there, and started close by. (From further away it may only have come through a neck.)
+				if ( _grid.What( cell ) > 0 && _started.Any( p => p.Distance( edge ) < close ) ) continue;
+				_started.Add( edge );
+				_grid.Follow( cell );
+				_following = true;
+			}
+			if ( !_grid.Go( timer, LookBudgetMs ) ) return;
+			_following = false;
+
+			if ( !_grid.IsHeld )
+			{
+				_stage = StageTake;
+				return;
+			}
+			if ( _grid.Necks.Count == 0 || _checkTries[0] >= MostTries || !SendNecks() ) continue;
+			// Look again once they're cut
+			_checkTries[0]++;
+			_stage = StageNone;
+			return;
+		}
 	}
 
 	/// <summary>
-	/// Fill in the cells whose middle is in this convex polygon, whichever way round it is.
+	/// Cut through the thin spots something hangs on by. False if they're too big for that after all.
 	/// </summary>
-	void Draw( List<Vector2> poly )
+	bool SendNecks()
 	{
-		var min = poly[0];
-		var max = poly[0];
-		foreach ( var p in poly )
+		// Boxes around the ones that are together
+		var boxes = new List<BBox>();
+		var step = new Vector3( 1f, 1f, 1f ) * _grid.Cell;
+		foreach ( var cell in _grid.Necks )
 		{
-			min = Vector2.Min( min, p );
-			max = Vector2.Max( max, p );
-		}
-		var x0 = Math.Max( (int)MathF.Ceiling( min.x - 0.5f ), 0 );
-		var x1 = Math.Min( (int)MathF.Floor( max.x - 0.5f ), LooseCells - 1 );
-		var y0 = Math.Max( (int)MathF.Ceiling( min.y - 0.5f ), 0 );
-		var y1 = Math.Min( (int)MathF.Floor( max.y - 0.5f ), LooseCells - 1 );
-		if ( y0 > y1 ) return;
-		var points = poly.ToArray();
-		for ( int x = x0; x <= x1; x++ )
-		{
-			var span = Span( points, x + 0.5f );
-			for ( int y = Math.Max( y0, (int)MathF.Ceiling( span.x - 0.5f ) ); y <= y1 && y + 0.5f <= span.y; y++ ) _lookGrid[y * LooseCells + x] = 1;
-		}
-	}
-
-	void SendLoose()
-	{
-		// Everything that connects to the edge of the picture is held. (There's a wall around the picture, mostly.)
-		var open = new List<int>();
-		for ( int i = 0; i < LooseCells; i++ )
-		{
-			open.Add( i );
-			open.Add( (LooseCells - 1) * LooseCells + i );
-			open.Add( i * LooseCells );
-			open.Add( i * LooseCells + LooseCells - 1 );
-		}
-		foreach ( var cell in open )
-			if ( _lookGrid[cell] == 1 ) Fill( cell, 2 );
-
-		for ( int start = 0; start < _lookGrid.Length; start++ )
-		{
-			if ( _lookGrid[start] != 1 ) continue;
-			var cells = Fill( start, 2 );
-
-			var points = new List<Vector2>();
-			foreach ( var cell in cells )
+			var middle = _grid.Middle( cell );
+			var box = new BBox( middle - step * 0.9f, middle + step * 0.9f );
+			for ( int i = boxes.Count - 1; i >= 0; i-- )
 			{
-				var x = cell % LooseCells;
-				var y = cell / LooseCells;
-				points.Add( new Vector2( x - 0.3f, y - 0.3f ) * _lookCell );
-				points.Add( new Vector2( x + 1.3f, y - 0.3f ) * _lookCell );
-				points.Add( new Vector2( x + 1.3f, y + 1.3f ) * _lookCell );
-				points.Add( new Vector2( x - 0.3f, y + 1.3f ) * _lookCell );
+				if ( !boxes[i].Overlaps( box ) ) continue;
+				box = new BBox( Vector3.Min( box.Mins, boxes[i].Mins ), Vector3.Max( box.Maxs, boxes[i].Maxs ) );
+				boxes.RemoveAt( i );
 			}
-			var hull = ConvexOutline( points );
-			if ( hull.Count < 3 ) continue;
-			var middle = Vector2.Zero;
-			foreach ( var p in hull ) middle += p;
-			middle /= hull.Count;
-			var radius = 0f;
-			var outline = new List<string>();
-			foreach ( var p in hull )
-			{
-				radius = MathF.Max( radius, (p - middle).Length );
-				outline.Add( $"{Written( p.x - middle.x )},{Written( p.y - middle.y )}" );
-			}
-			var position = _lookOrigin + _lookU * middle.x + _lookV * middle.y;
-			Send( KindLoose, _nextId++, new Vector4( position, radius + _lookThickness ), new Vector4( _lookNormal, _lookThickness ), 0, string.Join( ";", outline ) );
+			boxes.Add( box );
 		}
+		if ( boxes.Count > 6 ) return false;
+		foreach ( var box in boxes )
+			if ( box.Size.Length > _grid.Cell * 16f ) return false;
+
+		foreach ( var box in boxes )
+		{
+			var half = box.Size * 0.5f;
+			var u = FrameU( Vector3.Up );
+			var v = Vector3.Cross( Vector3.Up, u );
+			var across = MathF.Abs( u.x ) * half.x + MathF.Abs( u.y ) * half.y;
+			var along = MathF.Abs( v.x ) * half.x + MathF.Abs( v.y ) * half.y;
+			var outline = $"{Written( -across )},{Written( -along )};{Written( across )},{Written( -along )};{Written( across )},{Written( along )};{Written( -across )},{Written( along )}";
+			Send( KindLoose, _nextId++, new Vector4( box.Center + Vector3.Up * half.z, half.Length * 2f ), new Vector4( Vector3.Up, half.z * 2f ), 0, outline );
+		}
+		return true;
 	}
 
 	static string Written( float x ) => x.ToString( "0.00", System.Globalization.CultureInfo.InvariantCulture );
 
 	/// <summary>
-	/// Mark a cell, and everything it connects to side by side. Returns them all.
+	/// Send which faces the thing that was just followed is made of. Parts of a compiled map that aren't editable yet
+	/// can be in it too: it waits until those have been built.
 	/// </summary>
-	List<int> Fill( int start, int mark )
+	void SendFree()
 	{
-		var cells = new List<int>();
-		cells.Add( start );
-		_lookGrid[start] = mark;
-		for ( int i = 0; i < cells.Count; i++ )
-		{
-			var x = cells[i] % LooseCells;
-			if ( x > 0 ) FillNext( cells, cells[i] - 1, mark );
-			if ( x < LooseCells - 1 ) FillNext( cells, cells[i] + 1, mark );
-			if ( cells[i] >= LooseCells ) FillNext( cells, cells[i] - LooseCells, mark );
-			if ( cells[i] < LooseCells * (LooseCells - 1) ) FillNext( cells, cells[i] + LooseCells, mark );
-		}
-		return cells;
-	}
+		var first = _grid.Middle( _grid.Been[0] );
+		var box = new BBox( first, first );
+		foreach ( var cell in _grid.Been ) box = box.AddPoint( _grid.Middle( cell ) );
+		var middle = box.Center;
+		var reach = box.Size.Length * 0.5f + _grid.Cell;
+		if ( !_compiled.Whole( middle, reach, LookBudgetMs, _wholeMeshes, _wholeKeys ) ) return;
 
-	void FillNext( List<int> cells, int cell, int mark )
-	{
-		if ( _lookGrid[cell] != 1 ) return;
-		_lookGrid[cell] = mark;
-		cells.Add( cell );
+		var lines = new List<string>();
+		foreach ( var go in Scene.FindInPhysics( new Sphere( middle, reach ) ) )
+		{
+			var mc = go.GetComponent<MeshComponent>();
+			if ( IsMapMesh( mc ) ) AddFree( lines, MeshKey( mc ), mc.Mesh, mc.WorldTransform, middle, reach );
+		}
+		for ( int i = 0; i < _wholeMeshes.Count; i++ ) AddFree( lines, _wholeKeys[i], _wholeMeshes[i], Transform.Zero, middle, reach );
+		SendFaces( lines, middle, reach, 0f );
+		_stage = StageFollow;
 	}
 
 	/// <summary>
-	/// The convex outline of some points, counter-clockwise.
+	/// A face's number and where its middle is, so everyone can find it.
 	/// </summary>
-	static List<Vector2> ConvexOutline( List<Vector2> points )
+	string Named( PolygonMesh mesh, int index )
 	{
-		var sorted = points.OrderBy( p => p.x ).ThenBy( p => p.y ).ToList();
-		var hull = new List<Vector2>();
-		for ( int pass = 0; pass < 2; pass++ )
-		{
-			var first = hull.Count;
-			foreach ( var p in sorted )
-			{
-				while ( hull.Count >= first + 2 )
-				{
-					var a = hull[hull.Count - 2];
-					var b = hull[hull.Count - 1];
-					if ( (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) > 0.01f ) break;
-					hull.RemoveAt( hull.Count - 1 );
-				}
-				hull.Add( p );
-			}
-			hull.RemoveAt( hull.Count - 1 );
-			sorted.Reverse();
-		}
-		return hull;
+		var middle = _index.Middle( mesh, index );
+		return $"{index},{Written( middle.x )},{Written( middle.y )},{Written( middle.z )}";
+	}
+
+	void AddFree( List<string> lines, string key, PolygonMesh mesh, Transform tx, Vector3 middle, float reach )
+	{
+		var faces = new List<int>();
+		var numbers = new List<string>();
+		_index.Near( mesh, tx, middle, reach, faces );
+		foreach ( var f in faces )
+			if ( _grid.What( _grid.Near( _index.Middle( mesh, f ) ) ) == _grid.Id ) numbers.Add( Named( mesh, f ) );
+		if ( numbers.Count > 0 ) lines.Add( $"{key}\t{string.Join( ",", numbers )}" );
+	}
+
+	/// <summary>
+	/// Clear away crumbs that are nowhere near anything.
+	/// </summary>
+	void SendCrumbs()
+	{
+		if ( _crumbs.Count == 0 ) return;
+		var lines = new List<string>();
+		foreach ( var i in _crumbs )
+			if ( _lookMeshes[_edgeMesh[i]].IsValid() ) lines.Add( $"{MeshKey( _lookMeshes[_edgeMesh[i]] )}\t{Named( _lookMeshes[_edgeMesh[i]].Mesh, _edgeFace[i] )}" );
+		SendFaces( lines, _checkPosition[0], _checkRadius[0], JustGone );
+	}
+
+	/// <summary>In place of a thickness: it doesn't fall, it only goes away.</summary>
+	const float JustGone = -1f;
+
+	void SendFaces( List<string> lines, Vector3 middle, float reach, float thickness )
+	{
+		if ( lines.Count == 0 ) return;
+		// It tips over towards where the hole is, because there's room there
+		var way = (_checkPosition[0] - middle).WithZ( 0f );
+		way = way.Length > 4f ? way.Normal : Vector3.Zero;
+		Send( KindFree, _nextId++, new Vector4( middle, reach ), new Vector4( way, thickness ), 0, string.Join( "\n", lines ) );
 	}
 
 	// What's taken out while cutting a loose piece: polygons with their texture coordinates, material and shade
@@ -2336,7 +2351,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	}
 
 	/// <summary>
-	/// Cut a loose piece of a wall out, and let it fall.
+	/// Cut an outline out of the map, as deep as it says, and let what was in it fall.
 	/// </summary>
 	void DropPiece( Vector3 position, Vector3 normal, float reach, float thickness, string outline )
 	{
@@ -2366,6 +2381,46 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		if ( _collected.Count >= 4 ) SpawnChunk( normal, thickness );
 	}
 
+	/// <summary>
+	/// Take something that isn't connected to anything out of the map, and let it fall.
+	/// </summary>
+	void DropFaces( Vector3 way, float thickness, string which )
+	{
+		_collected.Clear(); _collectedCoords.Clear(); _collectedMaterials.Clear(); _collectedShades.Clear();
+		foreach ( var line in which.Split( '\n' ) )
+		{
+			var parts = line.Split( '\t' );
+			var mc = FindMesh( parts[0] );
+			if ( !IsMapMesh( mc ) ) continue;
+			var mesh = mc.Mesh;
+			var removed = new HashSet<int>();
+			var numbers = parts[1].Split( ',' );
+			for ( int i = 0; i + 3 < numbers.Length; i += 4 )
+			{
+				var index = _index.Find( mesh, mc.WorldTransform, numbers[i].ToInt(), new Vector3( numbers[i + 1].ToFloat(), numbers[i + 2].ToFloat(), numbers[i + 3].ToFloat() ), removed );
+				if ( index < 0 ) continue;
+				var face = mesh.FaceHandleFromIndex( index );
+				if ( mesh.GetFaceEdges( face ).Length < 3 ) continue;
+				var corners = new List<Vector3>();
+				foreach ( var vert in mesh.GetFaceVertices( face ) ) corners.Add( mc.WorldTransform.PointToWorld( mesh.GetVertexPosition( vert ) ) );
+				Collect( corners.ToArray(), mesh.GetFaceTextureCoords( face ), mesh.GetFaceMaterial( face ), ShadeOf( mesh, index ) );
+				removed.Add( index );
+			}
+			if ( removed.Count == 0 ) continue;
+
+			RememberOriginal( mc );
+			foreach ( var index in removed ) _index.Remove( mesh, index );
+			mesh.RemoveFaces( removed.Select( i => mesh.FaceHandleFromIndex( i ) ).ToArray() );
+			_dirty.Add( mc );
+		}
+		FinishCut();
+		if ( _collected.Count >= 4 && thickness != JustGone ) SpawnChunk( way, thickness );
+	}
+
+	/// <summary>
+	/// Make a falling thing of what was collected. If it's got a thickness, it's still in a hole that deep in a wall
+	/// facing this way. If not, there's room this way.
+	/// </summary>
 	void SpawnChunk( Vector3 normal, float thickness )
 	{
 		var points = new List<Vector3>();
@@ -2400,12 +2455,12 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			first += count;
 		}
 		// (Crumbs aren't worth it)
-		if ( _warming || size < 8f ) return;
+		if ( _warming || size < 8f || CountFaces( chunk ) < 4 || MathF.Min( box.Size.x, MathF.Min( box.Size.y, box.Size.z ) ) < 0.5f ) return;
 
 		var go = new GameObject( false, "destruction chunk" );
 		go.Flags |= GameObjectFlags.NotSaved;
 		go.NetworkMode = NetworkMode.Never;
-		go.Tags.Add( LooseningTag );
+		go.Tags.Add( thickness > 0f ? LooseningTag : ChunkTag );
 		go.WorldPosition = middle;
 		var part = go.AddComponent<MeshComponent>();
 		part.Collision = MeshComponent.CollisionType.Hull;
@@ -2414,15 +2469,24 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		var body = go.AddComponent<Rigidbody>();
 		go.Enabled = true;
 
-		// It's still jammed in its hole. First it's pushed out of that, through anything, to whichever side has room -
-		// the far one if both do - and only then does it fall.
-		var clear = thickness + 6f;
-		var ahead = thickness * 0.5f + clear;
-		var side = TraceMap( middle, middle - normal * ahead ).Hit && !TraceMap( middle, middle + normal * ahead ).Hit ? 1f : -1f;
-		body.Gravity = false;
-		body.Velocity = normal * side * PushSpeed;
-		body.AngularVelocity = Vector3.Cross( Vector3.Up, normal ) * side * 0.6f + Vector3.Random * 0.3f;
-		_chunkFree.Add( Time.Now + clear / PushSpeed );
+		if ( thickness > 0f )
+		{
+			// It's still jammed in its hole. First it's pushed out of that, through anything, to whichever side has room -
+			// the far one if both do - and only then does it fall.
+			var clear = thickness + 6f;
+			var ahead = thickness * 0.5f + clear;
+			var side = TraceMap( middle, middle - normal * ahead ).Hit && !TraceMap( middle, middle + normal * ahead ).Hit ? 1f : -1f;
+			body.Gravity = false;
+			body.Velocity = normal * side * PushSpeed;
+			body.AngularVelocity = Vector3.Cross( Vector3.Up, normal ) * side * 0.6f + Vector3.Random * 0.3f;
+			_chunkFree.Add( Time.Now + clear / PushSpeed );
+		}
+		else
+		{
+			body.Velocity = normal * 15f;
+			body.AngularVelocity = Vector3.Cross( Vector3.Up, normal ) * 0.4f + Vector3.Random * 0.2f;
+			_chunkFree.Add( 0f );
+		}
 
 		_chunks.Add( go );
 		_chunkDeath.Add( Time.Now + ChunkLife );
