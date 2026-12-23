@@ -81,6 +81,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	const int KindFree = 5;
 	/// <summary>What a laser swept over: the outline is the beam's start and end, before and after.</summary>
 	const int KindLaser = 6;
+	/// <summary>Something heavy going through a wall: a hole made at once, flat at the height the outline gives.</summary>
+	const int KindBreach = 7;
 	readonly Queue<int> _pendingKinds = new();
 	readonly Queue<int> _pendingIds = new();
 	readonly Queue<Vector4> _pendingA = new();
@@ -454,8 +456,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			try
 			{
 				WatchBulletImpacts();
-				if ( _enabled ) WatchCars();
-				else _carVelocity.Clear();
+				if ( _enabled ) WatchFast();
 			}
 			catch ( Exception e )
 			{
@@ -465,10 +466,12 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		UpdateDebris();
 		UpdateChunks();
+		UpdateCarried();
 		if ( Networking.IsHost ) { SyncJoined(); CheckLaser(); }
 		if ( _pendingIds.Count == 0 && !_blastOpen )
 		{
-			if ( Networking.IsHost && FindLoose() ) return;
+			// (Not while something's on its way through a hole: what comes loose around it would drop in its path)
+			if ( Networking.IsHost && Time.Now >= _looseAfter && FindLoose() ) return;
 			if ( _enabled ) GetReady();
 			return;
 		}
@@ -497,7 +500,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			}
 			else
 			{
-				var reach = kind >= KindLoose ? a.w + 4f : kind == KindHole ? a.w * 2f + MathF.Abs( b.w ) + 2f : BlastReach( a.w, b.w );
+				var reach = kind == KindLoose || kind == KindFree ? a.w + 4f : kind == KindHole ? a.w * 2f + MathF.Abs( b.w ) + 2f : BlastReach( a.w, b.w );
 				if ( !_compiled.Prepare( position, reach, FrameBudgetMs ) ) break;
 			}
 
@@ -514,7 +517,19 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 				else if ( kind == KindLoose ) DropPiece( position, normal, a.w, b.w, outline );
 				else if ( kind == KindFree ) DropFaces( normal, b.w, outline );
 				else if ( kind == KindLaser ) CutLaser();
-				else StartBlast( id, position, a.w, normal, b.w, kind, seed );
+				else
+				{
+					_breachFloor = NoFloor;
+					_breachPast = 0f;
+					if ( kind == KindBreach && outline != "" )
+					{
+						var floors = DestructionMath.Split( outline, ';' );
+						_breachFloor = floors[0].ToFloat();
+						_breachFloorBehind = floors[1].ToFloat();
+						_breachPast = floors[2].ToFloat();
+					}
+					StartBlast( id, position, a.w, normal, b.w, kind, seed );
+				}
 				_applied++;
 			}
 			catch ( Exception e )
@@ -707,6 +722,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	void StartBlast( int id, Vector3 position, float radius, Vector3 normal, float depth, int kind, int seed )
 	{
 		var soil = kind == KindSoil;
+		var breach = kind == KindBreach;
 		_blastId = id;
 		_blastPosition = position;
 		_blastNormal = normal;
@@ -733,7 +749,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			AddPart( rng, position, u, v, normal, radius * 1.12f, MathF.Min( radius * (0.05f + rng.NextSingle() * 0.05f), deep * 0.35f ), false, 7, 0.24f );
 
 		// The hole itself
-		AddPart( rng, position, u, v, normal, radius * (soil ? 0.98f : through ? 0.82f : 0.9f), deep, through, soil ? 9 : 7, soil ? 0.08f : 0.2f );
+		if ( breach ) AddBreach( rng, position, u, v, normal, radius, deep );
+		else AddPart( rng, position, u, v, normal, radius * (soil ? 0.98f : through ? 0.82f : 0.9f), deep, through, soil ? 9 : 7, soil ? 0.08f : 0.2f );
 
 		// Lumps off its edge
 		var lumps = kind == KindDeeper || radius < 14f ? 1 : soil || radius < 40f ? 2 : 3;
@@ -747,8 +764,59 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			var size = radius * ((through ? 0.26f : 0.32f) + rng.NextSingle() * 0.2f);
 			var at = position + out1 * radius * ((through ? 0.7f : 0.58f) + rng.NextSingle() * 0.2f);
 			var goes = through && rng.NextSingle() < 0.6f;
-			AddPart( rng, at, u, v, normal, size, goes ? deep : MathF.Min( deep * (0.3f + rng.NextSingle() * 0.35f), size ), goes, 5, 0.25f );
+			var lumpDepth = goes ? deep : MathF.Min( deep * (0.3f + rng.NextSingle() * 0.35f), size );
+			// (Nothing out of the floor something's about to drive over)
+			if ( breach && at.z - size * 1.3f < _breachFloor ) continue;
+			AddPart( rng, at, u, v, normal, size, lumpDepth, goes, 5, 0.25f );
 		}
+		if ( !breach ) return;
+
+		// The way through is made now, all of it: what's coming is nearly here
+		var points = _parts[0];
+		_parts.RemoveAt( 0 );
+		var shape = DestructionTopology.Hull( points );
+		if ( shape is not null )
+		{
+			Carve( DestructionVolume.Create( points, shape ), radius, Shades[1] );
+			_blastFaces += _liningFaces;
+			_blastRim = _rimAway.Length;
+			_blastMaterial = _rimMaterial;
+			FinishCut();
+			// It bursts out of the far side
+			SpawnDust( position - normal * (deep + 4f), -normal, radius );
+			SpawnDebris( position - normal * (deep + 4f), -normal, _rimMaterial, 10, 3.5f, 380f );
+		}
+		else Log.Warning( $"WorldDestruction: no shape for the hole of blast {id}" );
+		CarryThrough( id );
+	}
+
+	const float NoFloor = -1.0e30f;
+	/// <summary>
+	/// The height of the floor in front of the wall something's going through, or NoFloor, the height behind it, and
+	/// how far past the wall the hole goes on.
+	/// </summary>
+	float _breachFloor = NoFloor;
+	float _breachFloorBehind = NoFloor;
+	float _breachPast;
+
+	/// <summary>
+	/// The hole something goes through: nearly round, as wide at the back as at the front, and flat along the floor.
+	/// </summary>
+	void AddBreach( Random rng, Vector3 position, Vector3 u, Vector3 v, Vector3 n, float radius, float depth )
+	{
+		var points = new List<Vector3>();
+		var turn = rng.NextSingle() * DestructionMath.Tau;
+		var proud = MathF.Max( 1f, radius * 0.06f );
+		AddRing( points, rng, position, u, v, n, turn, radius, 0.06f, 10, proud, proud * 0.6f );
+		AddRing( points, rng, position, u, v, n, turn + 0.3f, radius * 0.98f, 0.06f, 9, -depth - _breachPast - proud * 1.6f, proud * 0.6f );
+		// Flat along the floor at the front, and along the floor behind at the back. (Not quite level: a flat side with
+		// more than three corners would confuse the hull.)
+		for ( int i = 0; i < points.Count; i++ )
+		{
+			var floor = i < 10 ? _breachFloor : _breachFloorBehind;
+			if ( points[i].z < floor ) points[i] = points[i].WithZ( floor + i * 0.06f );
+		}
+		_parts.Add( points.ToArray() );
 	}
 
 	/// <summary>
@@ -1158,7 +1226,9 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		{
 			WakePhysics( position, volume.Outer * 2f );
 			// Chips knock out a few crumbs; punctures through metal and the like don't
-			if ( radius >= ChipRadius ) SpawnDebris( position + normal * 1.5f, normal, _rimMaterial, Game.Random.Int( 1, 3 ), 1.2f, 120f );
+			// (These touch nothing, and are gone in a moment: they fly back the way the next bullet comes, and one
+			// lying in the pit would stop it too)
+			if ( radius >= ChipRadius ) SpawnDebris( position + normal * 1.5f, normal, _rimMaterial, Game.Random.Int( 1, 3 ), 1.2f, 120f, false, true );
 		}
 		LastTimings = $"bullet hole r={radius:0.0}: {_carveTimings}, effects {timer * 1000f - carvedMs:0.0}ms ({touched.Count} meshes, lining {_liningFaces} faces)";
 	}
@@ -2285,56 +2355,316 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// </summary>
 	static Vector2 LiningTexture( Vector3 p, Vector3 normal, Vector2 repeats ) => DestructionCompiledMap.WorldTextureCoord( p, normal ) * repeats;
 
-	// Vehicles. A car hitting the map hard enough knocks a crater into it; the harder, the bigger. Scripts
-	// can't listen to collisions or the cars' impact event, so the host watches each car's speed instead:
-	// a big sudden drop is a crash, and a trace along the way it was going finds what it hit.
+	//
+	// Things that hit the map hard. A car, or anything else heavy and fast enough, breaks what it runs into: a hole
+	// right through if that's thin enough for how hard it hits, big enough for the thing to carry on through it, and
+	// a dent if not.
+	//
+	// It has to be seen coming. By the time something has hit a wall it has stopped, and a hole then is too late to
+	// go through. So the host looks a little way ahead of everything that's moving fast, and breaks the wall just
+	// before it gets there. That hole is made at once and in one piece, not a step at a time like a blast's, so the
+	// way is clear when the thing arrives; the lumps around it follow.
+	//
+	// It can still be too late: for a car driven by someone else, whose own machine hears about the hole a moment
+	// after its car hit the wall. So whoever moves the thing is also told what speed it should come out with, and
+	// gives it that when its own hole is made. It's a bit less than it went in with: going through costs something.
+	//
 
-	public const float CrashSpeed = 450f;
-	public const float BigCrashSpeed = 1400f;
-	readonly Dictionary<GameObject, Vector3> _carVelocity = new();
-	readonly Dictionary<GameObject, float> _nextCrash = new();
+	/// <summary>How fast something has to be going into a surface to break it, in units a second.</summary>
+	public const float BreakSpeed = 400f;
+	/// <summary>
+	/// And how hard it has to hit: its mass times that speed. A melon thrown as hard as you like does nothing. (For
+	/// scale: a buggy is 1400, a crate a couple of hundred, so a buggy at 450 just gets through a 32 unit wall.)
+	/// </summary>
+	const float BreakPower = 30000f;
+	/// <summary>How far ahead of something to look, in seconds, at least.</summary>
+	const float BreakAhead = 0.1f;
+	/// <summary>It goes through a unit of wall for each this much of how hard it hits, up to this thick.</summary>
+	const float PowerPerUnit = 18000f;
+	const float MostThrough = 96f;
+	const int MostBreaksPerSecond = 6;
+	/// <summary>Nothing lower than this above the bottom of what's moving is in its way.</summary>
+	const float StepOver = 26f;
+	/// <summary>Skins of a wall this close behind each other are gone through as one.</summary>
+	const float LayerGap = 48f;
 
-	void WatchCars()
+	// Host: the bodies that were moving fast when they were last all looked at, which is only every few frames
+	readonly List<Rigidbody> _fast = new();
+	int _fastScan;
+	readonly Dictionary<GameObject, float> _nextBreak = new();
+	readonly Dictionary<GameObject, Vector3> _lastBreak = new();
+	// (Where each thing someone else moves was, and when: this machine isn't told how fast those go)
+	readonly Dictionary<Rigidbody, Vector3> _lastPlace = new();
+	readonly Dictionary<Rigidbody, float> _lastSeen = new();
+	int _breaksThisSecond;
+	RealTimeSince _breakSecond;
+	/// <summary>When the search for loose pieces may carry on.</summary>
+	float _looseAfter;
+
+	void WatchFast()
 	{
-		foreach ( var car in Scene.GetAllComponents<FourWheelVehicle>() )
+		if ( _breakSecond > 1f ) { _breakSecond = 0; _breaksThisSecond = 0; }
+
+		_fastScan--;
+		if ( _fastScan <= 0 )
 		{
-			var body = car.GetComponent<Rigidbody>();
-			if ( !body.IsValid() ) continue;
-
-			var key = car.GameObject;
-			var velocity = body.Velocity;
-			var before = _carVelocity.ContainsKey( key ) ? _carVelocity[key] : velocity;
-			_carVelocity[key] = velocity;
-
-			// How much of the speed it had along its old heading was lost since last frame
-			var speed = before.Length;
-			if ( speed < CrashSpeed ) continue;
-			var heading = before / speed;
-			var lost = speed - DestructionMath.Dot( velocity, heading );
-			if ( lost < CrashSpeed ) continue;
-
-			OnCarImpact( car, heading, lost );
+			_fastScan = 3;
+			_fast.Clear();
+			var nearly = BreakSpeed * 0.6f;
+			foreach ( var body in Scene.GetAllComponents<Rigidbody>() )
+			{
+				var velocity = SpeedOf( body );
+				if ( velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z >= nearly * nearly ) _fast.Add( body );
+			}
+			if ( _nextBreak.Count > 64 ) { _nextBreak.Clear(); _lastBreak.Clear(); }
+			if ( _lastPlace.Count > 256 ) { _lastPlace.Clear(); _lastSeen.Clear(); }
 		}
 
-		if ( _carVelocity.Count > 64 ) _carVelocity.Clear();
+		foreach ( var body in _fast )
+			if ( body.IsValid() ) LookAhead( body );
 	}
 
-	void OnCarImpact( FourWheelVehicle car, Vector3 heading, float speed )
+	/// <summary>
+	/// How fast a body is going. For one that another machine moves, that's worked out from where it was last time.
+	/// </summary>
+	Vector3 SpeedOf( Rigidbody body )
 	{
-		var key = car.GameObject;
-		if ( _nextCrash.ContainsKey( key ) && Time.Now < _nextCrash[key] ) return;
+		if ( !body.IsProxy ) return body.Velocity;
 
-		// What it ran into: trace from the middle of the car the way it was going, a bit past its front
-		var bounds = key.GetBounds();
+		var now = Time.Now;
+		var place = body.WorldPosition;
+		var velocity = body.Velocity;
+		float seen;
+		if ( _lastSeen.TryGetValue( body, out seen ) && now - seen > 0.001f && now - seen < 0.5f )
+		{
+			var moved = (place - _lastPlace[body]) / (now - seen);
+			if ( moved.Length > velocity.Length ) velocity = moved;
+		}
+		_lastPlace[body] = place;
+		_lastSeen[body] = now;
+		return velocity;
+	}
+
+	/// <summary>
+	/// Host: is this about to hit the map hard? Then break what it's about to hit.
+	/// </summary>
+	void LookAhead( Rigidbody body )
+	{
+		var velocity = SpeedOf( body );
+		var speed = velocity.Length;
+		if ( speed < BreakSpeed ) return;
+
+		// Not people, and not what's fallen out of the map already
+		var go = body.GameObject;
+		if ( go.Tags.Has( "player" ) || go.Tags.Has( ChunkTag ) || go.Tags.Has( LooseningTag ) || go.Tags.Has( DestructionCompiledMap.Fallen ) ) return;
+		var mass = MathF.Min( body.Mass, 3000f );
+		if ( mass * speed < BreakPower || _breaksThisSecond >= MostBreaksPerSecond ) return;
+
+		// How big it is across: its two smaller sides, whichever way it's turned
+		var size = go.GetLocalBounds().Size * go.WorldScale;
+		var longest = MathF.Max( size.x, MathF.Max( size.y, size.z ) );
+		var across = MathF.Sqrt( MathF.Max( size.x * size.x + size.y * size.y + size.z * size.z - longest * longest, 1f ) ) * 0.5f;
+
+		// The way it's going, as far as it gets in the time a hole takes: from its middle, from both sides, and from
+		// low down on both sides, because what's in the way can be a post that the middle would pass. Not so low
+		// that it finds a kerb, though: a car drives over that.
+		var heading = velocity / speed;
+		var bounds = go.GetBounds();
 		var from = bounds.Center;
-		var reach = bounds.Size.Length * 0.5f + 32f;
-		var tr = TraceMap( from, from + heading * reach );
-		if ( !tr.Hit ) return;
+		// (Further when frames are slow: it's the number of frames that a hole takes)
+		var reach = bounds.Size.Length * 0.5f + speed * MathF.Max( BreakAhead, Time.Delta * 5f );
+		var side = DestructionMath.Cross( Vector3.Up, heading );
+		side = (side.Length < 0.1f ? Vector3.Right : side.Normal) * (across * 0.55f);
+		var low = Vector3.Down * (MathF.Abs( heading.z ) < 0.5f ? (from.z - bounds.Mins.z - StepOver).Clamp( 0f, across * 0.5f ) : 0f);
 
-		_nextCrash[key] = Time.Now + 0.4f;
+		var nearest = reach;
+		var normal = Vector3.Zero;
+		var hit = Vector3.Zero;
+		for ( int i = 0; i < 5; i++ )
+		{
+			var start = from + (i == 0 ? Vector3.Zero : i == 1 ? side : i == 2 ? -side : i == 3 ? side + low : low - side);
+			var tr = TraceMap( start, start + heading * reach );
+			// (Only if it's clearly nearer than what the middle is heading for: that's where the hole goes)
+			if ( !tr.Hit || tr.StartedSolid || tr.Distance >= nearest - (i == 0 ? 0f : 3f) ) continue;
+			// Only what it's going into counts, not what it scrapes along or drives up
+			if ( -DestructionMath.Dot( heading, tr.Normal ) < 0.7f ) continue;
+			nearest = tr.Distance;
+			normal = tr.Normal;
+			hit = tr.HitPosition;
+		}
+		if ( normal == Vector3.Zero ) return;
+		var into = -DestructionMath.Dot( heading, normal ) * speed;
+		if ( into < BreakSpeed || mass * into < BreakPower ) return;
 
-		var size = MathX.Remap( speed, CrashSpeed, BigCrashSpeed, 14f, 56f );
-		RequestBlast( tr.HitPosition + tr.Normal, size );
+		// Once for each thing it hits: it's still on its way to this one for a few frames. After a dent, nothing for
+		// a while wherever it is: it isn't going through, and would only dig as long as it's pushed.
+		float next;
+		if ( _nextBreak.TryGetValue( go, out next ) && Time.Now < next && (_lastBreak[go] == Vector3.Zero || (_lastBreak[go] - hit).Length < 48f) ) return;
+		_breaksThisSecond++;
+		var through = Break( go, hit, from + heading * nearest, normal, velocity, mass * into, across );
+		_nextBreak[go] = Time.Now + (through ? 0.35f : 0.8f);
+		_lastBreak[go] = through ? hit : Vector3.Zero;
+	}
+
+	/// <summary>
+	/// Host: something this big across is about to hit the map this hard. <paramref name="position"/> is where it
+	/// touches first, <paramref name="middle"/> where its middle gets to: the hole it goes through is around that.
+	/// True if it's going through, false if it only makes a dent.
+	/// </summary>
+	bool Break( GameObject go, Vector3 position, Vector3 middle, Vector3 normal, Vector3 velocity, float power, float across )
+	{
+		// Everything it has to get through: a wall is often two skins with a gap between, and a hole in the first
+		// alone would only let it as far as the second
+		var thickness = 0f;
+		var solid = 0f;
+		var at = position;
+		for ( int layer = 0; layer < 4; layer++ )
+		{
+			var one = MeasureThickness( at, normal );
+			if ( one >= Solid )
+			{
+				if ( layer == 0 ) solid = Solid;
+				break;
+			}
+			solid += one;
+			thickness = DestructionMath.Dot( position - at, normal ) + one;
+			var behind = at - normal * (one + 0.5f);
+			var next = TraceMap( behind, behind - normal * LayerGap );
+			if ( !next.Hit || next.StartedSolid || DestructionMath.Dot( next.Normal, normal ) < 0.5f ) break;
+			at = next.HitPosition;
+		}
+
+		Log.Info( $"WorldDestruction: {go.Name} hits {position} at {velocity.Length:0}: {(solid >= Solid ? "solid" : $"{solid:0} thick")}, gets through {MathF.Min( power / PowerPerUnit, MostThrough ):0}" );
+		if ( solid > MathF.Min( power / PowerPerUnit, MostThrough ) )
+		{
+			// Too thick to go through: a dent, the size of what hit it, smaller if it didn't hit all that hard
+			SendBlasts( position + normal, (across * 0.8f * MathX.Remap( power, BreakPower, 600000f, 0.5f, 1f )).Clamp( MinRadius, 56f ) );
+			return false;
+		}
+
+		// A hole it fits through. Where that's in a wall, the floor in front of it stays as it is, so the hole is
+		// flat at the bottom: a car has to be able to drive through it.
+		// (With room to spare: the hole's a rough shape, and what's coming isn't a ball)
+		var radius = (across * 1.22f + 8f).Clamp( 12f, MaxRadius );
+		// It also clears a little way past the wall, where there's often a post or a pipe right behind it. And the
+		// floor on the far side can be a step higher: then the bottom of the hole slopes up to it, which leaves a ramp
+		// where there'd be a kerb to hit at speed.
+		var past = (across * 0.6f).Clamp( 16f, 48f );
+		var floor = "";
+		if ( MathF.Abs( normal.z ) < 0.5f )
+		{
+			var front = FloorAt( middle + normal * 12f, radius + 8f );
+			var back = FloorAt( middle - normal * (thickness + past), radius + 8f );
+			if ( front > NoFloor ) floor = $"{Written( front + 0.5f )};{Written( (back > NoFloor ? back : front) + 0.5f )};{Written( past )}";
+		}
+
+		_looseAfter = Time.Now + 0.6f;
+		var id = _nextId++;
+		Send( KindBreach, id, DestructionMath.V4( middle, radius ), DestructionMath.V4( normal, -thickness ), Game.Random.Int( 1, 2147483646 ), floor );
+		Carry( go, velocity * (1f - (0.12f + thickness / 200f).Clamp( 0.12f, 0.5f )), id, middle );
+		CheckLoose( middle, radius );
+		return true;
+	}
+
+	/// <summary>
+	/// How high the floor is under a point, or NoFloor if there's none within reach.
+	/// </summary>
+	float FloorAt( Vector3 point, float reach )
+	{
+		var down = TraceMap( point, point + Vector3.Down * reach );
+		return down.Hit && !down.StartedSolid && down.Normal.z > 0.7f ? down.HitPosition.z : NoFloor;
+	}
+
+	// The things to carry on through a hole that's still to be made here: which hole, what, how fast and where, and
+	// how many frames until it's given that speed (none yet while the hole isn't made)
+	readonly List<int> _carryHole = new();
+	readonly List<GameObject> _carryObject = new();
+	readonly List<Vector3> _carrySpeed = new();
+	readonly List<Vector3> _carryPlace = new();
+	readonly List<float> _carryUntil = new();
+	readonly List<int> _carryFrames = new();
+	readonly List<int> _carryTries = new();
+	/// <summary>The last hole of that kind made here, in case one's made before word of what goes through it comes.</summary>
+	int _lastBreach;
+
+	/// <summary>
+	/// Something is going through a hole that's on its way: whoever moves it gives it this speed once the hole's made.
+	/// </summary>
+	[Rpc.Broadcast( NetFlags.HostOnly )]
+	static void Carry( GameObject go, Vector3 velocity, int hole, Vector3 position )
+	{
+		var system = GetCurrent();
+		if ( system is null || !go.IsValid() ) return;
+		system._carryHole.Add( hole );
+		system._carryObject.Add( go );
+		system._carrySpeed.Add( velocity );
+		system._carryPlace.Add( position );
+		system._carryUntil.Add( Time.Now + 2f );
+		system._carryFrames.Add( system._lastBreach == hole ? DestructionCompiledMap.FramesToDraw : 0 );
+		system._carryTries.Add( 0 );
+	}
+
+	/// <summary>
+	/// The hole's made. What was going through it is sent on its way a few frames from now: a mesh that's been
+	/// rebuilt takes that long to be solid in its new shape, and until then the wall is still there to run into.
+	/// </summary>
+	void CarryThrough( int hole )
+	{
+		_lastBreach = hole;
+		for ( int i = 0; i < _carryHole.Count; i++ )
+			if ( _carryHole[i] == hole && _carryFrames[i] == 0 && _carryTries[i] == 0 ) _carryFrames[i] = DestructionCompiledMap.FramesToDraw;
+	}
+
+	/// <summary>
+	/// Every frame, on every machine: give what's due to go through a hole its speed, if it's this machine's to move.
+	/// Once when the way is open, and once more a little later if it's still stuck.
+	/// </summary>
+	void UpdateCarried()
+	{
+		for ( int i = _carryHole.Count - 1; i >= 0; i-- )
+		{
+			if ( _carryUntil[i] < Time.Now )
+			{
+				ForgetCarried( i );
+				continue;
+			}
+			if ( _carryFrames[i] == 0 ) continue;
+			_carryFrames[i]--;
+			if ( _carryFrames[i] > 0 ) continue;
+
+			var go = _carryObject[i];
+			var body = go.IsValid() ? go.GetComponent<Rigidbody>() : null;
+			// (Not if it's somewhere else by now)
+			if ( !body.IsValid() || body.IsProxy || (go.WorldPosition - _carryPlace[i]).Length > 400f )
+			{
+				ForgetCarried( i );
+				continue;
+			}
+
+			var speed = _carrySpeed[i];
+			var along = DestructionMath.Dot( body.Velocity, speed.Normal );
+			// The first time whatever it's doing: going through costs speed even if it never touched. The second
+			// only if something stopped it after all.
+			if ( _carryTries[i] == 0 || along < speed.Length * 0.5f )
+			{
+				body.Velocity = speed;
+				body.AngularVelocity = body.AngularVelocity * 0.3f;
+			}
+			_carryTries[i]++;
+			if ( _carryTries[i] >= 2 ) ForgetCarried( i );
+			else _carryFrames[i] = 6;
+		}
+	}
+
+	void ForgetCarried( int i )
+	{
+		_carryHole.RemoveAt( i );
+		_carryObject.RemoveAt( i );
+		_carrySpeed.RemoveAt( i );
+		_carryPlace.RemoveAt( i );
+		_carryUntil.RemoveAt( i );
+		_carryFrames.RemoveAt( i );
+		_carryTries.RemoveAt( i );
 	}
 
 	/// <summary>
@@ -2364,7 +2694,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	readonly List<float> _debrisDeath = new();
 	Model _chunkModel;
 
-	void SpawnDebris( Vector3 position, Vector3 away, Material material, int count, float size, float speed, bool earth = false )
+	void SpawnDebris( Vector3 position, Vector3 away, Material material, int count, float size, float speed, bool earth = false, bool crumbs = false )
 	{
 		if ( _warming || count <= 0 ) return;
 
@@ -2409,7 +2739,12 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			body.AngularVelocity = Vector3.Random * 12f;
 
 			_debris.Add( go );
-			_debrisDeath.Add( Time.Now + DebrisLife * Game.Random.Float( 0.7f, 1.2f ) );
+			_debrisDeath.Add( Time.Now + (crumbs ? 1f : DebrisLife * Game.Random.Float( 0.7f, 1.2f )) );
+			if ( crumbs )
+			{
+				go.Tags.Remove( ChunkTag );
+				go.Tags.Add( LooseningTag );
+			}
 		}
 
 		while ( _debris.Count > MaxDebris ) RemoveDebris( 0 );
@@ -3094,6 +3429,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		part.SmoothingAngle = 0f;
 		part.Mesh = chunk;
 		var body = go.AddComponent<Rigidbody>();
+		// Light for its size: by its volume a slab of wall would weigh more than a car, and stop one dead
+		body.MassOverride = (size * 1.2f).Clamp( 5f, 120f );
 		go.Enabled = true;
 
 		if ( thickness > 0f )

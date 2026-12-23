@@ -553,19 +553,33 @@ public sealed class DestructionCompiledMap
 		var faces = new List<int>();
 		foreach ( var i in Overlapping( _fragmentCells, _wideFragments, _bounds, Around( point, 1f ) ) )
 		{
-			if ( _state[i] == Shown || !Build( i, timer, DestructionMath.Huge ) || _state[i] != Built ) continue;
+			// One that's a piece already counts too. A fragment is everything of one material, often a whole
+			// building's walls, and a hole anywhere in it makes all of it a piece: leaving those out made every other
+			// wall of the building look as if it had no other side.
+			if ( !Build( i, timer, DestructionMath.Huge ) || (_state[i] != Built && _state[i] != Shown) ) continue;
 			var mesh = _meshes[i];
+			if ( mesh is null ) continue;
 			faces.Clear();
 			_index.Near( mesh, Transform.Zero, point, 1f, faces );
 			foreach ( var index in faces )
 			{
 				var corners = mesh.GetFaceVertices( mesh.FaceHandleFromIndex( index ) );
+				if ( corners.Length < 3 ) continue;
 				var a = mesh.GetVertexPosition( corners[0] );
 				var b = mesh.GetVertexPosition( corners[1] );
 				var c = mesh.GetVertexPosition( corners[2] );
 				var n = DestructionMath.Cross( b - a, c - a ).Normal;
 				if ( DestructionMath.Dot( n, facing ) < 0.3f || MathF.Abs( DestructionMath.Dot( point - a, n ) ) > 1f ) continue;
-				if ( DestructionMath.Dot( DestructionMath.Cross( b - a, point - a ), n ) >= -0.1f && DestructionMath.Dot( DestructionMath.Cross( c - b, point - b ), n ) >= -0.1f && DestructionMath.Dot( DestructionMath.Cross( a - c, point - c ), n ) >= -0.1f ) return true;
+
+				// Inside all its sides (a piece that's been cut can have more than three)
+				var inside = true;
+				for ( int k = 0; k < corners.Length && inside; k++ )
+				{
+					var p = mesh.GetVertexPosition( corners[k] );
+					var q = mesh.GetVertexPosition( corners[(k + 1) % corners.Length] );
+					if ( DestructionMath.Dot( DestructionMath.Cross( q - p, point - p ), n ) < -0.1f ) inside = false;
+				}
+				if ( inside ) return true;
 			}
 		}
 		return false;
