@@ -12,6 +12,10 @@
 // blocks instead, one for each brush. Those can't be cut, so a block near a hole is taken out whole, after every
 // piece with a face on it has been made: together they're its surface.
 //
+// Some mounted games' maps (Carmageddon 2's) aren't compiled that way: everything that doesn't move is one ordinary
+// model (ModelRenderer) with one collision mesh (ModelCollider). There a fragment is everything with one material, and
+// its original is hidden by giving that material's slot one that draws nothing.
+//
 // Props are in the render models too, but their collision isn't in the world's mesh. That's what tells them apart,
 // and they're left alone.
 //
@@ -45,7 +49,13 @@ public sealed class DestructionCompiledMap
 
 	// The map's fragments, as parallel lists
 	readonly List<AggregateRenderer> _renderers = new();
+	/// <summary>In place of a renderer above, on a map that's one model.</summary>
+	readonly List<ModelRenderer> _modelRenderers = new();
 	readonly List<int> _fragments = new();
+	// Where its triangles are in its model's indices, and what to add to those
+	readonly List<int> _starts = new();
+	readonly List<int> _counts = new();
+	readonly List<int> _firsts = new();
 	readonly List<BBox> _bounds = new();
 	readonly List<string> _names = new();
 	readonly List<GameObject> _pieces = new();
@@ -67,6 +77,8 @@ public sealed class DestructionCompiledMap
 	readonly List<List<int>> _original = new();
 	readonly List<uint[]> _unread = new();
 	readonly Dictionary<Vector3, long> _triangles = new();
+	/// <summary>Another triangle in the same place, for each that has one: both sides of something, say.</summary>
+	readonly Dictionary<long, long> _twins = new();
 	readonly HashSet<int> _changedShapes = new();
 
 	// The world's solid blocks, if it has any: the shape (null once it's been taken out), its bounds, its
@@ -110,7 +122,24 @@ public sealed class DestructionCompiledMap
 	/// <summary>
 	/// Has the map this was made from been taken away, for another one?
 	/// </summary>
-	public bool IsGone => _listed && !_renderers[0].IsValid();
+	public bool IsGone => _listed && !IsThere( 0 );
+
+	bool IsThere( int i ) => _modelRenderers[i] is not null ? _modelRenderers[i].IsValid() : _renderers[i].IsValid();
+
+	Model ModelOf( int i ) => _modelRenderers[i] is not null ? _modelRenderers[i].Model : _renderers[i].Model;
+
+	// The model whose vertices were asked for last. They're a copy every time, and a whole city's can be in one model.
+	Model _lastModel;
+	Vertex[] _lastVertices;
+	uint[] _lastIndices;
+
+	void ReadModel( Model model )
+	{
+		if ( _lastModel == model && _lastVertices is not null ) return;
+		_lastModel = model;
+		_lastVertices = model.GetVertices();
+		_lastIndices = model.GetIndices();
+	}
 
 	/// <summary>
 	/// Take away the pieces of a map that's gone. They're not part of it, so they'd stay behind.
@@ -160,6 +189,26 @@ public sealed class DestructionCompiledMap
 		var result = new List<GameObject>();
 		foreach ( var c in _scene.GetAllComponents<PhysicsCollider>() )
 			if ( c.Tags.Has( "world" ) && !c.Tags.HasAny( NotSolid ) && !c.Tags.Has( "source1_entity" ) ) result.Add( c.GameObject );
+		foreach ( var renderer in WorldModels() ) result.Add( renderer.GameObject );
+		return result;
+	}
+
+	/// <summary>
+	/// The models a map is made of, if it's one that's made that way: part of the world, solid, and not part of another
+	/// one. (What's below it are things of their own, that move or get smashed.)
+	/// </summary>
+	List<ModelRenderer> WorldModels()
+	{
+		var result = new List<ModelRenderer>();
+		foreach ( var any in _scene.GetAllComponents<AggregateRenderer>() ) return result;
+		foreach ( var collider in _scene.GetAllComponents<ModelCollider>() )
+		{
+			if ( !collider.Static || !collider.Tags.Has( "world" ) || collider.Tags.HasAny( NotSolid ) || collider.Tags.Has( "source1_entity" ) ) continue;
+			var go = collider.GameObject;
+			if ( go.Parent.IsValid() && go.Parent.Tags.Has( "world" ) ) continue;
+			var renderer = go.GetComponent<ModelRenderer>();
+			if ( renderer.IsValid() && renderer.Model is not null && renderer.Model == collider.Model && DestructionMath.IsIdentity( go.WorldTransform ) ) result.Add( renderer );
+		}
 		return result;
 	}
 
@@ -181,11 +230,12 @@ public sealed class DestructionCompiledMap
 		foreach ( var go in CollisionObjects() )
 		{
 			_collision.Add( go );
-			var body = go.GetComponent<PhysicsCollider>().KeyframeBody;
+			var solid = go.GetComponent<PhysicsCollider>();
+			var body = solid is not null ? solid.KeyframeBody : go.GetComponent<ModelCollider>().KeyframeBody;
 			if ( body is null ) continue;
 			foreach ( var shape in body.Shapes )
 			{
-				if ( !shape.IsMeshShape && !shape.IsHullShape ) continue;
+				if ( !shape.IsMeshShape && (!shape.IsHullShape || solid is null) ) continue;
 				Vector3[] corners;
 				uint[] indices;
 				shape.Triangulate( out corners, out indices );
@@ -226,18 +276,94 @@ public sealed class DestructionCompiledMap
 				var saved = fragments[i]["Bounds"];
 				var bounds = new BBox( Vector3.Parse( saved["Mins"].ToString() ), Vector3.Parse( saved["Maxs"].ToString() ) );
 				File( _fragmentCells, _wideFragments, _fragments.Count, bounds );
-				_renderers.Add( renderer );
-				_fragments.Add( i );
-				_bounds.Add( bounds );
-				_names.Add( $"{PieceName}{model.Name} {i}" );
-				_pieces.Add( null );
-				_meshes.Add( null );
-				_found.Add( null );
-				_state.Add( New );
-				_middles.Add( null );
+				AddFragment( renderer, null, i, bounds, $"{PieceName}{model.Name} {i}", model.GetIndexStart( i ), model.GetIndexCount( i ), model.GetBaseVertex( i ) );
 			}
 		}
+		foreach ( var renderer in WorldModels() ) ListModel( renderer );
 		_listed = _fragments.Count > 0;
+	}
+
+	void AddFragment( AggregateRenderer renderer, ModelRenderer whole, int fragment, BBox bounds, string name, int start, int count, int first )
+	{
+		_renderers.Add( renderer );
+		_modelRenderers.Add( whole );
+		_fragments.Add( fragment );
+		_bounds.Add( bounds );
+		_names.Add( name );
+		_starts.Add( start );
+		_counts.Add( count );
+		_firsts.Add( first );
+		_pieces.Add( null );
+		_meshes.Add( null );
+		_found.Add( null );
+		_state.Add( New );
+		_middles.Add( null );
+	}
+
+	/// <summary>
+	/// List the fragments of a map that's one model: a mesh for each material. A material that more than one mesh has
+	/// is left alone, because it can only be hidden on all of them at once.
+	/// </summary>
+	void ListModel( ModelRenderer renderer )
+	{
+		var model = renderer.Model;
+		var names = new List<string>();
+		foreach ( var material in model.Materials ) names.Add( material is null ? "" : material.Name );
+
+		var drawNames = new List<string>();
+		var drawStarts = new List<int>();
+		var drawCounts = new List<int>();
+		var at = 0;
+		foreach ( var mesh in model.MeshInfo.Meshes )
+			foreach ( var draw in mesh.DrawCalls )
+			{
+				drawNames.Add( draw.Material is null ? "" : draw.Material.Name );
+				drawStarts.Add( at );
+				drawCounts.Add( draw.Indices );
+				at += draw.Indices;
+			}
+
+		ReadModel( model );
+		if ( _lastIndices is null || _lastIndices.Length != at ) return;
+		for ( int d = 0; d < drawNames.Count; d++ )
+		{
+			var slot = names.IndexOf( drawNames[d] );
+			if ( slot < 0 || drawCounts[d] < 3 || drawNames.IndexOf( drawNames[d] ) != d || drawNames.LastIndexOf( drawNames[d] ) != d ) continue;
+			var bounds = FileTriangles( _fragments.Count, drawStarts[d], drawCounts[d] );
+			AddFragment( null, renderer, slot, bounds, $"{PieceName}{model.Name} {slot}", drawStarts[d], drawCounts[d], 0 );
+		}
+	}
+
+	/// <summary>
+	/// File a fragment under the grid cells its triangles are in, and work out its bounds. One material can be all over
+	/// a city, and going by its bounds a hole anywhere would reach every one of them.
+	/// </summary>
+	BBox FileTriangles( int item, int start, int count )
+	{
+		var lowest = _lastVertices[(int)_lastIndices[start]].Position;
+		var highest = lowest;
+		for ( int k = start; k + 2 < start + count; k += 3 )
+		{
+			var a = _lastVertices[(int)_lastIndices[k]].Position;
+			var b = _lastVertices[(int)_lastIndices[k + 1]].Position;
+			var c = _lastVertices[(int)_lastIndices[k + 2]].Position;
+			var low = DestructionMath.Min( a, DestructionMath.Min( b, c ) );
+			var high = DestructionMath.Max( a, DestructionMath.Max( b, c ) );
+			lowest = DestructionMath.Min( lowest, low );
+			highest = DestructionMath.Max( highest, high );
+
+			var x1 = Cell( high.x ); var y1 = Cell( high.y ); var z1 = Cell( high.z );
+			for ( int x = Cell( low.x ); x <= x1; x++ )
+				for ( int y = Cell( low.y ); y <= y1; y++ )
+					for ( int z = Cell( low.z ); z <= z1; z++ )
+					{
+						var key = DestructionFaceIndex.CellKey( x, y, z );
+						if ( !_fragmentCells.ContainsKey( key ) ) _fragmentCells[key] = new List<int>();
+						var there = _fragmentCells[key];
+						if ( there.Count == 0 || there[there.Count - 1] != item ) there.Add( item );
+					}
+		}
+		return new BBox( lowest, highest );
 	}
 
 	int _readShape;
@@ -277,7 +403,9 @@ public sealed class DestructionCompiledMap
 				list.Add( a );
 				list.Add( b );
 				list.Add( c );
-				_triangles[TriangleKey( corners[a], corners[b], corners[c] )] = shape + k;
+				var key = TriangleKey( corners[a], corners[b], corners[c] );
+				if ( _triangles.ContainsKey( key ) ) _twins[shape + k] = _triangles[key];
+				_triangles[key] = shape + k;
 			}
 			_original[_readShape] = new List<int>( list );
 			_readShape++;
@@ -478,12 +606,12 @@ public sealed class DestructionCompiledMap
 	{
 		if ( _middles[i] is not null ) return _middles[i];
 
-		var model = _renderers[i].Model;
-		var vertices = model.GetVertices();
-		var indices = model.GetIndices();
-		var start = model.GetIndexStart( _fragments[i] );
-		var first = model.GetBaseVertex( _fragments[i] );
-		var middles = new Vector3[model.GetIndexCount( _fragments[i] ) / 3];
+		ReadModel( ModelOf( i ) );
+		var vertices = _lastVertices;
+		var indices = _lastIndices;
+		var start = _starts[i];
+		var first = _firsts[i];
+		var middles = new Vector3[_counts[i] / 3];
 		for ( int t = 0; t < middles.Length; t++ )
 		{
 			var k = start + t * 3;
@@ -678,6 +806,7 @@ public sealed class DestructionCompiledMap
 		foreach ( var go in CollisionObjects() )
 		{
 			var collider = go.GetComponent<PhysicsCollider>();
+			if ( collider is null ) continue;
 			collider.Enabled = false;
 			collider.Enabled = true;
 			if ( collider.KeyframeBody is null ) continue;
@@ -701,20 +830,125 @@ public sealed class DestructionCompiledMap
 	Vertex[] _buildVertices;
 	uint[] _buildIndices;
 
+	// For a map whose light is in lightmaps: the lightmap of the piece being built, and each of its walls so far -
+	// how a place on it gives a place in the lightmap, and the material that has that in it
+	Texture _bakedR;
+	readonly List<Vector4> _bakedU = new();
+	readonly List<Vector4> _bakedV = new();
+	readonly List<Vector4> _bakedStyles = new();
+	readonly List<Material> _bakedMaterials = new();
+
+	// All materials made for that, with the same, and what's made of them for things that don't stay where they are
+	readonly Dictionary<Material, Vector4> _bakedAcross = new();
+	readonly Dictionary<Material, Vector4> _bakedDown = new();
+	readonly Dictionary<Material, Material> _bakedLoose = new();
+	/// <summary>By what's in them, so a piece that's built again after a repair gets the same ones.</summary>
+	readonly Dictionary<string, Material> _bakedMade = new();
+
+	/// <summary>
+	/// Does this material have the light of one wall of the map in it?
+	/// </summary>
+	public bool IsBaked( Material material ) => material is not null && _bakedAcross.ContainsKey( material );
+
+	/// <summary>
+	/// The material for something that comes off the map here. The light in a wall's own goes by where in the world it
+	/// is, which would slide over anything that moves.
+	/// </summary>
+	public Material Loose( Material material, Vector3 at )
+	{
+		if ( !IsBaked( material ) ) return material;
+		if ( _bakedLoose.ContainsKey( material ) ) return _bakedLoose[material];
+		var u = _bakedAcross[material];
+		var v = _bakedDown[material];
+		var loose = material.CreateCopy( $"{material.Name} loose" );
+		loose.Set( "LightU", new Vector4( 0f, 0f, 0f, at.x * u.x + at.y * u.y + at.z * u.z + u.w ) );
+		loose.Set( "LightV", new Vector4( 0f, 0f, 0f, at.x * v.x + at.y * v.y + at.z * v.z + v.w ) );
+		_bakedLoose[material] = loose;
+		return loose;
+	}
+
+	static Texture FindTexture( Material material, string name ) => material.GetTexture( name ) ?? material.GetTexture( $"g_t{name}" );
+
+	/// <summary>
+	/// The material for a triangle on a map whose light is in lightmaps. An editable mesh has no room for the
+	/// coordinates into those, but a wall is flat, so they follow from the place in the world: how, is in the material.
+	/// The triangles of one wall share one.
+	/// </summary>
+	Material BakedMaterial( Vector3 a, Vector3 b, Vector3 c, Vector4 ta, Vector4 tb, Vector4 tc, Color32 styles )
+	{
+		for ( int i = 0; i < _bakedMaterials.Count; i++ )
+		{
+			var u = _bakedU[i];
+			var v = _bakedV[i];
+			if ( MathF.Abs( a.x * u.x + a.y * u.y + a.z * u.z + u.w - ta.x ) > BakedClose || MathF.Abs( a.x * v.x + a.y * v.y + a.z * v.z + v.w - ta.y ) > BakedClose ) continue;
+			if ( MathF.Abs( b.x * u.x + b.y * u.y + b.z * u.z + u.w - tb.x ) > BakedClose || MathF.Abs( b.x * v.x + b.y * v.y + b.z * v.z + v.w - tb.y ) > BakedClose ) continue;
+			if ( MathF.Abs( c.x * u.x + c.y * u.y + c.z * u.z + u.w - tc.x ) > BakedClose || MathF.Abs( c.x * v.x + c.y * v.y + c.z * v.z + v.w - tc.y ) > BakedClose ) continue;
+			var s = _bakedStyles[i];
+			if ( s.x != styles.r || s.y != styles.g || s.z != styles.b || s.w != styles.a ) continue;
+			return _bakedMaterials[i];
+		}
+
+		// The directions in which the coordinates grow, and how fast
+		var ab = b - a;
+		var ac = c - a;
+		var n = DestructionMath.Cross( ab, ac );
+		var size = DestructionMath.Dot( n, n );
+		if ( size < 0.0001f ) return _bakedMaterials.Count > 0 ? _bakedMaterials[_bakedMaterials.Count - 1] : _buildMaterial;
+		var p = DestructionMath.Cross( ac, n ) / size;
+		var q = DestructionMath.Cross( n, ab ) / size;
+		var du = p * (tb.x - ta.x) + q * (tc.x - ta.x);
+		var dv = p * (tb.y - ta.y) + q * (tc.y - ta.y);
+		var across = DestructionMath.V4( du, ta.x - DestructionMath.Dot( du, a ) );
+		var down = DestructionMath.V4( dv, ta.y - DestructionMath.Dot( dv, a ) );
+
+		var made = MakeBaked( _buildMaterial, across, down, styles );
+		_bakedU.Add( across );
+		_bakedV.Add( down );
+		_bakedStyles.Add( new Vector4( styles.r, styles.g, styles.b, styles.a ) );
+		_bakedMaterials.Add( made );
+		return made;
+	}
+
+	/// <summary>About a quarter of a dot of a lightmap that's 512 across.</summary>
+	static readonly float BakedClose = 0.0005f;
+
+	Material MakeBaked( Material original, Vector4 across, Vector4 down, Color32 styles )
+	{
+		var key = $"{original.Name} {across} {down} {styles}";
+		if ( _bakedMade.ContainsKey( key ) ) return _bakedMade[key];
+		var made = Material.Load( "destruction/materials/baked_piece.vmat" ).CreateCopy( $"destruction {original.Name} {_bakedAcross.Count}" );
+		_bakedMade[key] = made;
+		made.Set( "Color", FindTexture( original, "Color" ) );
+		made.Set( "LightmapR", FindTexture( original, "LightmapR" ) );
+		made.Set( "LightmapG", FindTexture( original, "LightmapG" ) );
+		made.Set( "LightmapB", FindTexture( original, "LightmapB" ) );
+		made.Set( "LightU", across );
+		made.Set( "LightV", down );
+		var halfLife = original.ShaderName.Contains( "goldsrc" );
+		made.Set( "HalfLife", halfLife ? 1f : 0f );
+		// Quake's corners say which lights are in the lightmap. (Half-Life's do too, but where scripts can't see it.)
+		if ( !halfLife ) made.Set( "LightStyles", new Vector4( Style( styles.r ), Style( styles.g ), Style( styles.b ), Style( styles.a ) ) );
+		_bakedAcross[made] = across;
+		_bakedDown[made] = down;
+		return made;
+	}
+
+	/// <summary>How much a light counts: not if there is none, or if it's one that starts switched off.</summary>
+	static float Style( int number ) => number == 255 || number == 63 ? 0f : 1f;
+
 	/// <summary>
 	/// Build a piece's mesh, without showing it. False if the time was up first: carry on with it next time.
 	/// </summary>
 	bool Build( int i, RealTimeSince timer, float budgetMs )
 	{
 		if ( _state[i] != New ) return true;
-		var renderer = _renderers[i];
-		if ( !renderer.IsValid() ) return true;
+		if ( !IsThere( i ) ) return true;
 
-		var model = renderer.Model;
+		var model = ModelOf( i );
 		var draw = _fragments[i];
-		var start = model.GetIndexStart( draw );
-		var count = model.GetIndexCount( draw );
-		var first = model.GetBaseVertex( draw );
+		var start = _starts[i];
+		var count = _counts[i];
+		var first = _firsts[i];
 		if ( _building != i )
 		{
 			if ( timer * 1000f > budgetMs ) return false;
@@ -725,10 +959,13 @@ public sealed class DestructionCompiledMap
 			_buildMesh = new PolygonMesh();
 			_buildSlot = _index.Open( _buildMesh );
 			_buildFound = new List<int>();
-			_buildVertices = model.GetVertices();
-			_buildIndices = model.GetIndices();
+			ReadModel( model );
+			_buildVertices = _lastVertices;
+			_buildIndices = _lastIndices;
 			_buildScale = Vector2.One;
 			_buildMaterial = model.Materials[draw < model.Materials.Length ? draw : 0];
+			_bakedR = _buildMaterial is null ? null : FindTexture( _buildMaterial, "LightmapR" );
+			_bakedU.Clear(); _bakedV.Clear(); _bakedStyles.Clear(); _bakedMaterials.Clear();
 			// An older game's materials take their light from a lightmap, which a piece hasn't got, and scripts can't
 			// read their texture coordinates
 			_buildOld = _buildMaterial is not null && _buildMaterial.ShaderName.Contains( "source1" );
@@ -763,6 +1000,11 @@ public sealed class DestructionCompiledMap
 				{
 					_buildFound.Add( (int)(at / 100000000L) );
 					_buildFound.Add( (int)(at % 100000000L) );
+					while ( _twins.TryGetValue( at, out at ) )
+					{
+						_buildFound.Add( (int)(at / 100000000L) );
+						_buildFound.Add( (int)(at % 100000000L) );
+					}
 				}
 
 				var face = _buildMesh.AddFace( h[k], h[k + 1], h[k + 2] );
@@ -770,7 +1012,14 @@ public sealed class DestructionCompiledMap
 				if ( index < 0 ) continue;
 				var middle = (a + b + c) / 3f;
 				_index.Add( _buildSlot, index, middle, MathF.Max( (a - middle).Length, MathF.Max( (b - middle).Length, (c - middle).Length ) ) );
-				if ( _buildMaterial is not null ) _buildMesh.SetFaceMaterial( face, _buildMaterial );
+				if ( _bakedR is not null )
+				{
+					var va = _buildVertices[(int)_buildIndices[start + _buildAt + k] + first];
+					var vb = _buildVertices[(int)_buildIndices[start + _buildAt + k + 1] + first];
+					var vc = _buildVertices[(int)_buildIndices[start + _buildAt + k + 2] + first];
+					_buildMesh.SetFaceMaterial( face, BakedMaterial( a, b, c, va.TexCoord1, vb.TexCoord1, vc.TexCoord1, va.Color ) );
+				}
+				else if ( _buildMaterial is not null ) _buildMesh.SetFaceMaterial( face, _buildMaterial );
 
 				var coords = new List<Vector2>();
 				if ( _buildOld )
@@ -922,10 +1171,9 @@ public sealed class DestructionCompiledMap
 	{
 		if ( _blocks.Count == 0 ) return false;
 
-		var model = _renderers[i].Model;
-		var start = model.GetIndexStart( _fragments[i] );
-		var first = model.GetBaseVertex( _fragments[i] );
-		var triangles = model.GetIndexCount( _fragments[i] ) / 3;
+		var start = _starts[i];
+		var first = _firsts[i];
+		var triangles = _counts[i] / 3;
 		foreach ( var t in new int[] { 0, triangles / 2, triangles - 1 } )
 		{
 			var a = _buildVertices[(int)_buildIndices[start + t * 3] + first].Position;
@@ -944,8 +1192,14 @@ public sealed class DestructionCompiledMap
 	void Show( List<int> fragments, bool show )
 	{
 		var renderers = new HashSet<AggregateRenderer>();
+		var models = new HashSet<ModelRenderer>();
 		foreach ( var i in fragments )
-			if ( _renderers[i].IsValid() ) renderers.Add( _renderers[i] );
+		{
+			if ( !IsThere( i ) ) continue;
+			if ( _modelRenderers[i] is null ) renderers.Add( _renderers[i] );
+			else models.Add( _modelRenderers[i] );
+		}
+		foreach ( var renderer in models ) ShowMaterials( renderer, fragments, show );
 
 		foreach ( var renderer in renderers )
 		{
@@ -956,6 +1210,25 @@ public sealed class DestructionCompiledMap
 			renderer.Enabled = false;
 			renderer.Enabled = true;
 		}
+	}
+
+	/// <summary>
+	/// The same on a map that's one model, a material at a time. (Scripts can't set a material's slot directly, only
+	/// through what the renderer saves.)
+	/// </summary>
+	void ShowMaterials( ModelRenderer renderer, List<int> fragments, bool show )
+	{
+		var node = renderer.Serialize();
+		if ( node["Materials"] is null ) node["Materials"] = new System.Text.Json.Nodes.JsonObject();
+		if ( node["Materials"]["indexed"] is null ) node["Materials"]["indexed"] = new System.Text.Json.Nodes.JsonObject();
+		var slots = node["Materials"]["indexed"].AsObject();
+		foreach ( var i in fragments )
+		{
+			if ( _modelRenderers[i] != renderer ) continue;
+			if ( show ) slots.Remove( $"{_fragments[i]}" );
+			else slots[$"{_fragments[i]}"] = "destruction/materials/nothing.vmat";
+		}
+		renderer.DeserializeImmediately( node.AsObject() );
 	}
 
 	void UpdateCollision()

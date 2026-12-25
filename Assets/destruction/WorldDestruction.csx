@@ -170,8 +170,12 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		system._enabled = enabled;
 		Log.Info( $"WorldDestruction: {(enabled ? "on" : "off")}" );
-		if ( enabled && system._compiled.Count == 0 && !system.Scene.GetAllComponents<MeshComponent>().Any( mc => mc.Tags.Has( "world" ) ) )
+		if ( enabled && system._compiled.Count == 0 && !system.Scene.GetAllComponents<MeshComponent>().Any( mc => mc.Tags.Has( "world" ) && !mc.Tags.Has( DestructionCompiledMap.Fallen ) ) )
+		{
+			// An older s&box map (.vpk): the engine draws it itself, and scripts can't get at any of it
 			Log.Warning( "WorldDestruction: this map has nothing that can be destroyed" );
+			Sandbox.UI.Notices.AddNotice( "block", Color.Orange, "This map can't be destroyed: it's an older kind of map that addons can't change", 8f );
+		}
 	}
 
 	/// <summary>
@@ -1811,7 +1815,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 				inAll += entry.Value;
 				if ( IsSoilMaterial( entry.Key ) ) inSoil += entry.Value;
 			}
-			if ( EarthMaterial() is not null && ((shade.r == SoilShade.r && shade.g == SoilShade.g && shade.b == SoilShade.b) || (shade.r == Shades[1].r && shade.g == Shades[1].g && inSoil > inAll * 0.3f)) )
+			// (Not where the light is in the walls' own materials: there may be none to see the earth by)
+			if ( !_compiled.IsBaked( _rimMaterial ) && EarthMaterial() is not null && ((shade.r == SoilShade.r && shade.g == SoilShade.g && shade.b == SoilShade.b) || (shade.r == Shades[1].r && shade.g == Shades[1].g && inSoil > inAll * 0.3f)) )
 			{
 				_rimMaterial = EarthMaterial();
 				texture = new Vector2( EarthRepeats, EarthRepeats );
@@ -2795,6 +2800,11 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		if ( _chunkModel is null ) _chunkModel = Model.Load( "models/dev/box.vmdl" );
 		if ( _chunkModel is null || _chunkModel.IsError ) return;
+		if ( _compiled.IsBaked( material ) )
+		{
+			material = _compiled.Loose( material, position );
+			earth = false;
+		}
 		if ( earth && EarthMaterial() is not null ) material = EarthMaterial();
 
 		for ( int i = 0; i < count; i++ )
@@ -3512,7 +3522,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			{
 				var face = chunk.AddFace( h[first], h[first + k], h[first + k + 1] );
 				if ( int.Parse( face.ToString() ) < 0 ) continue;
-				if ( _collectedMaterials[i] is not null ) chunk.SetFaceMaterial( face, _collectedMaterials[i] );
+				if ( _collectedMaterials[i] is not null ) chunk.SetFaceMaterial( face, _compiled.Loose( _collectedMaterials[i], middle ) );
 				if ( uvs is not null && uvs.Length == count )
 				{
 					var coords = new List<Vector2>();

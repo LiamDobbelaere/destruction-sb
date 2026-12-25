@@ -1,0 +1,4 @@
+"Layer0"
+{
+	"shader"		"destruction/shaders/baked_piece.shader"
+}
