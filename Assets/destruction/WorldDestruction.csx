@@ -54,6 +54,13 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// </summary>
 	static readonly List<GameObjectSystem> _systems = new();
 
+	/// <summary>For tests: how many holes were made, how many probes there are, and what the last blast came from.</summary>
+	public static string WatcherReport()
+	{
+		var system = GetCurrent();
+		return system is null ? "0|0|" : $"{system._nextId}|{system._watcher.Count}|{system._watcher.LastBlast}";
+	}
+
 	/// <summary>For tests: does the map draw a face here, facing this way?</summary>
 	public static bool IsDrawnAt( Vector3 point, Vector3 facing )
 	{
@@ -110,6 +117,10 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// </summary>
 	DestructionCompiledMap _compiled;
 	readonly DestructionFaceIndex _index = new();
+	/// <summary>
+	/// Host: finds the blasts and shots of weapons that don't say so themselves.
+	/// </summary>
+	DestructionWatcher _watcher;
 	int _applied;
 
 	/// <summary>
@@ -129,6 +140,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	{
 		_systems.Add( this );
 		_compiled = new DestructionCompiledMap( scene, _index );
+		_watcher = new DestructionWatcher( scene );
 		Listen( GameObjectSystem.Stage.StartUpdate, 0, ProcessQueue, "WorldDestruction" );
 	}
 
@@ -169,6 +181,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		if ( system is null ) return;
 
 		system._enabled = enabled;
+		if ( !enabled ) system._watcher.Stop();
 		Log.Info( $"WorldDestruction: {(enabled ? "on" : "off")}" );
 		if ( enabled && system._compiled.Count == 0 && !system.Scene.GetAllComponents<MeshComponent>().Any( mc => mc.Tags.Has( "world" ) && !mc.Tags.Has( DestructionCompiledMap.Fallen ) ) )
 		{
@@ -414,6 +427,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		_explodedAt = Time.Now;
 		_exploded = e.Position;
 		_explodedRadius = e.Radius;
+		_watcher.NoteBlast( e.Position, e.Radius * ExplosionRadiusScale );
 		RequestBlast( e.Position, e.Radius * ExplosionRadiusScale );
 	}
 
@@ -553,7 +567,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			try
 			{
 				WatchBulletImpacts();
-				if ( _enabled ) WatchFast();
+				if ( _enabled ) { WatchFast(); WatchWeapons(); }
 			}
 			catch ( Exception e )
 			{
@@ -1110,9 +1124,34 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		_decals.UnionWith( Scene.GetAllComponents<Decal>() );
 	}
 
+	/// <summary>
+	/// Host: make holes for what the watcher found.
+	/// </summary>
+	void WatchWeapons()
+	{
+		_watcher.Update();
+		for ( int i = 0; i < _watcher.Blasts.Count; i++ ) RequestBlast( _watcher.Blasts[i], _watcher.BlastSizes[i] );
+		for ( int i = 0; i < _watcher.Shots.Count; i++ ) RequestBulletHole( _watcher.Shots[i], _watcher.ShotNormals[i], _watcher.ShotMarks[i] );
+	}
+
+	/// <summary>
+	/// Half-Life's marks aren't on what they hit, but loose at the top of the scene: "{shot1 decal" and so on.
+	/// </summary>
+	bool OnLooseMark( GameObject mark )
+	{
+		if ( !mark.Name.EndsWith( " decal" ) || !(mark.Name.Contains( "shot" ) || mark.Name.Contains( "bullet" ) || mark.Name.Contains( "break" )) ) return false;
+		var into = mark.WorldRotation.Forward;
+		var tr = TraceMap( mark.WorldPosition - into * 3f, mark.WorldPosition + into * 6f );
+		if ( !tr.Hit ) return true;
+		_watcher.NoteMark( mark.WorldPosition );
+		RequestBulletHole( tr.HitPosition, tr.Normal, tr.Surface?.ResourceName ?? "" );
+		return true;
+	}
+
 	void OnDecal( GameObject mark )
 	{
 		if ( !mark.IsValid() ) return;
+		if ( OnLooseMark( mark ) ) return;
 
 		// (The decal can be on a child of the mark)
 		if ( !IsBulletMark( mark ) )
@@ -1127,6 +1166,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		if ( !(mc.IsValid() && !mc.HideInGame) && !_compiled.IsWhole( on ) ) return;
 
 		// The decal faces into the surface
+		_watcher.NoteMark( mark.WorldPosition );
 		RequestBulletHole( mark.WorldPosition, -mark.WorldRotation.Forward, mark.Name );
 	}
 
