@@ -37,10 +37,18 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	public const float MaxRadius = 128f;
 
 	/// <summary>
-	/// How long we're allowed to spend applying queued blasts each frame, in milliseconds. A blast that's
-	/// started always finishes, so this only spreads out several blasts arriving at once.
+	/// How long we're allowed to spend making queued holes each frame, in milliseconds. It's enough for the odd
+	/// blast. When more arrive than that can make, they fall behind: then it goes up with how long the next one
+	/// has been waiting, to the most there is for it at <see cref="LateSeconds"/>. (Twice as much again hardly
+	/// catches up any sooner: slower frames mean fewer of them.)
 	/// </summary>
 	const float FrameBudgetMs = 12f;
+	const float MostBudgetMs = 25f;
+	/// <summary>Waiting this long isn't noticed yet, in seconds.</summary>
+	const float SoonSeconds = 0.25f;
+	const float LateSeconds = 2f;
+	/// <summary>For players who want every hole right away, however long the frame takes.</summary>
+	const float NoLimitMs = 1000000f;
 
 	/// <summary>
 	/// How long to spend each frame getting the map around the players ready to be cut, in milliseconds.
@@ -59,6 +67,16 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	{
 		var system = GetCurrent();
 		return system is null ? "0|0|" : $"{system._nextId}|{system._watcher.Count}|{system._watcher.LastBlast}";
+	}
+
+	/// <summary>
+	/// For tests: how many holes are waiting, how many were made here, how long the last one waited in seconds, and
+	/// how long all of them took to make in milliseconds.
+	/// </summary>
+	public static string QueueReport()
+	{
+		var system = GetCurrent();
+		return system is null ? "0|0|0|0" : $"{system._pendingIds.Count}|{system._applied}|{system._waited}|{system._spentMs}";
 	}
 
 	/// <summary>For tests: does the map draw a face here, facing this way?</summary>
@@ -110,6 +128,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	readonly Queue<Vector4> _pendingB = new();
 	readonly Queue<int> _pendingSeeds = new();
 	readonly Queue<string> _pendingOutlines = new();
+	/// <summary>When each arrived here, to know how far behind we are.</summary>
+	readonly Queue<float> _pendingSince = new();
 	int _nextId = 1;
 
 	/// <summary>
@@ -122,6 +142,11 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// </summary>
 	DestructionWatcher _watcher;
 	int _applied;
+	/// <summary>When the last hole that was started arrived, and how long it waited, in seconds.</summary>
+	float _blastSince;
+	float _waited;
+	/// <summary>How long was spent on holes so far, in milliseconds.</summary>
+	float _spentMs;
 
 	/// <summary>
 	/// Host: each map mesh that's been cut, as it was before that, so a cleanup can put it back. (Nothing for the
@@ -141,6 +166,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		_systems.Add( this );
 		_compiled = new DestructionCompiledMap( scene, _index );
 		_watcher = new DestructionWatcher( scene );
+		_instant = ReadInstant();
 		Listen( GameObjectSystem.Stage.StartUpdate, 0, ProcessQueue, "WorldDestruction" );
 	}
 
@@ -261,10 +287,33 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	}
 
 	/// <summary>
+	/// More holes than this in <see cref="BarrageSeconds"/> - a meteor storm, a carpet of bombs - and the rest get
+	/// simpler ones, that take less than half the time to make.
+	/// </summary>
+	const int BarrageHoles = 10;
+	const float BarrageSeconds = 2f;
+	/// <summary>In a blast's outline: make a simple one.</summary>
+	const string Simple = "simple";
+	/// <summary>Host: when the last holes were sent.</summary>
+	readonly Queue<float> _sentAt = new();
+
+	/// <summary>
+	/// Host: are there so many holes at once that they should be simple? It's for the host to say, because they have
+	/// to be the same for everyone.
+	/// </summary>
+	bool IsBarrage()
+	{
+		while ( _sentAt.Count > 0 && Time.Now - _sentAt.Peek() > BarrageSeconds ) _sentAt.Dequeue();
+		return _sentAt.Count >= BarrageHoles;
+	}
+
+	/// <summary>
 	/// Host: find the surfaces a blast reaches - the floor, and the wall next to it - and send a hole in each.
 	/// </summary>
 	void SendBlasts( Vector3 position, float radius )
 	{
+		var barrage = IsBarrage();
+		var how = barrage ? Simple : "";
 		var points = new List<Vector3>();
 		var normals = new List<Vector3>();
 		var distances = new List<float>();
@@ -313,7 +362,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 			// What's left of it by the time it gets there
 			var size = MathF.Sqrt( MathF.Max( radius * radius - distances[i] * distances[i], 0f ) );
-			if ( size < MathF.Max( MinRadius, radius * 0.4f ) - 0.01f ) continue;
+			if ( size < MathF.Max( MinRadius, radius * (barrage ? 0.6f : 0.4f) ) - 0.01f ) continue;
 
 			// On the edge of a hole that goes through something? Then it makes that hole wider, the way the hole
 			// went - not a new one into the edge, the way the edge faces.
@@ -338,7 +387,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 				if ( done ) continue;
 
 				RememberThrough( on, facing, thick, size );
-				Send( KindBlast, _nextId++, DestructionMath.V4( on, size ), DestructionMath.V4( facing, -thick ), Game.Random.Int( 1, 2147483646 ), "" );
+				Send( KindBlast, _nextId++, DestructionMath.V4( on, size ), DestructionMath.V4( facing, -thick ), Game.Random.Int( 1, 2147483646 ), how );
+				_sentAt.Enqueue( Time.Now );
 				sent.Add( DestructionMath.V4( on, size ) );
 				continue;
 			}
@@ -346,7 +396,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			var thickness = MeasureThickness( points[i], normals[i] );
 			var depth = thickness <= size * 1.1f ? -thickness : size * (kinds[i] == KindSoil ? 0.45f : 0.6f);
 			if ( depth < 0f ) RememberThrough( points[i], normals[i], thickness, size );
-			Send( kinds[i], _nextId++, DestructionMath.V4( points[i], size ), DestructionMath.V4( normals[i], depth ), Game.Random.Int( 1, 2147483646 ), "" );
+			Send( kinds[i], _nextId++, DestructionMath.V4( points[i], size ), DestructionMath.V4( normals[i], depth ), Game.Random.Int( 1, 2147483646 ), how );
+			_sentAt.Enqueue( Time.Now );
 			sent.Add( DestructionMath.V4( points[i], size ) );
 		}
 		if ( sent.Count == 0 ) return;
@@ -418,6 +469,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		system._pendingB.Enqueue( b );
 		system._pendingSeeds.Enqueue( seed );
 		system._pendingOutlines.Enqueue( outline );
+		system._pendingSince.Enqueue( RealTime.Now );
 	}
 
 	void Global.IExplosionEvents.OnExploded( ExplosionEvent e, GameObject explosion )
@@ -546,6 +598,60 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		Log.Info( $"WorldDestruction: [{label}] {faces} faces and {corners} corners in {meshes} meshes, {system._applied} holes applied here" );
 	}
 
+	//
+	// How fast holes are made on this machine. Everyone makes the same ones in the same order, each at their own
+	// pace, so this is up to each player.
+	//
+
+	/// <summary>Where this player's choice is kept. (Scripts can't use cookies.)</summary>
+	const string InstantFile = "destruction_instant.txt";
+	bool _instant;
+
+	static bool ReadInstant()
+	{
+		try
+		{
+			return FileSystem.Data.FileExists( InstantFile ) && FileSystem.Data.ReadAllText( InstantFile ) == "1";
+		}
+		catch ( Exception e )
+		{
+			Log.Warning( $"WorldDestruction: couldn't read {InstantFile}: {e.Message}" );
+			return false;
+		}
+	}
+
+	/// <summary>
+	/// Does this player want every hole at once, rather than a smooth game?
+	/// </summary>
+	public static bool IsInstant() => GetCurrent()?._instant ?? ReadInstant();
+
+	/// <summary>
+	/// Make every hole the moment it's there, or spread them out when there are many. Only for this player.
+	/// </summary>
+	public static void SetInstant( bool instant )
+	{
+		FileSystem.Data.WriteAllText( InstantFile, instant ? "1" : "0" );
+		var system = GetCurrent();
+		if ( system is not null ) system._instant = instant;
+	}
+
+	/// <summary>
+	/// Are more holes waiting than there's time for? Then there's less dust and rubble: that's for looks, and costs
+	/// as much of a frame as the holes do.
+	/// </summary>
+	bool IsBehind => _pendingIds.Count > 3;
+
+	/// <summary>
+	/// How long to spend on holes this frame, in milliseconds.
+	/// </summary>
+	float HoleBudget()
+	{
+		if ( _instant ) return NoLimitMs;
+		var since = _pendingSince.Count > 0 ? _pendingSince.Peek() : _blastSince;
+		var late = ((RealTime.Now - since - SoonSeconds) / (LateSeconds - SoonSeconds)).Clamp( 0f, 1f );
+		return FrameBudgetMs + (MostBudgetMs - FrameBudgetMs) * late;
+	}
+
 	void ProcessQueue()
 	{
 		// A hotload brings a fresh, empty list
@@ -588,7 +694,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		}
 
 		RealTimeSince started = 0;
-		while ( (_pendingIds.Count > 0 || _blastOpen) && started * 1000f < FrameBudgetMs )
+		var budget = HoleBudget();
+		while ( (_pendingIds.Count > 0 || _blastOpen) && started * 1000f < budget )
 		{
 			if ( _blastOpen )
 			{
@@ -607,12 +714,12 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			// On a compiled map, the pieces around a hole may still have to be built. Then the hole waits.
 			if ( kind == KindLaser )
 			{
-				if ( !PrepareLaser( _pendingOutlines.Peek(), a.w, b.w > 0f ) ) break;
+				if ( !PrepareLaser( _pendingOutlines.Peek(), a.w, b.w > 0f, budget ) ) break;
 			}
 			else
 			{
 				var reach = kind == KindLoose || kind == KindFree ? a.w + 4f : kind == KindHole ? a.w * 2f + MathF.Abs( b.w ) + 2f : BlastReach( a.w, b.w );
-				if ( !_compiled.Prepare( position, reach, FrameBudgetMs ) ) break;
+				if ( !_compiled.Prepare( position, reach, budget ) ) break;
 			}
 
 			var id = _pendingIds.Dequeue();
@@ -621,6 +728,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			_pendingB.Dequeue();
 			_pendingSeeds.Dequeue();
 			var outline = _pendingOutlines.Dequeue();
+			_blastSince = _pendingSince.Dequeue();
+			_waited = RealTime.Now - _blastSince;
 
 			try
 			{
@@ -639,7 +748,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 						_breachFloorBehind = floors[1].ToFloat();
 						_breachPast = floors[2].ToFloat();
 					}
-					StartBlast( id, position, a.w, normal, b.w, kind, seed );
+					StartBlast( id, position, a.w, normal, b.w, kind, seed, outline == Simple );
 				}
 				_applied++;
 			}
@@ -651,6 +760,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 
 		// Laser cuts come in quick succession: their meshes are only rebuilt once for all there was time for
 		if ( !_blastOpen && _dirty.Count > 0 ) FinishCut();
+		_spentMs += started * 1000f;
 	}
 
 	/// <summary>
@@ -681,6 +791,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		_pendingB.Clear();
 		_pendingSeeds.Clear();
 		_pendingOutlines.Clear();
+		_pendingSince.Clear();
 	}
 
 	/// <summary>
@@ -748,12 +859,12 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			PunchHole( HoleVolume( top, ChipRadius, Vector3.Up, ChipDepth, 1 ), top, ChipRadius, Vector3.Up );
 			var beside = top + Vector3.Forward * 16f;
 			PunchHole( HoleVolume( beside, PunctureRadius, Vector3.Up, -70f, 2 ), beside, PunctureRadius, Vector3.Up );
-			StartBlast( 0, top + Vector3.Left * 16f, 30f, Vector3.Up, 10f, KindBlast, 3 );
+			StartBlast( 0, top + Vector3.Left * 16f, 30f, Vector3.Up, 10f, KindBlast, 3, false );
 			while ( _blastOpen ) BlastNext();
-			StartBlast( 0, top + Vector3.Left * 8f, 16f, Vector3.Up, -64f, KindDeeper, 4 );
+			StartBlast( 0, top + Vector3.Left * 8f, 16f, Vector3.Up, -64f, KindDeeper, 4, false );
 			while ( _blastOpen ) BlastNext();
 			DropPiece( top + Vector3.Right * 20f, Vector3.Up, 12f, 64f, "-4,-4;4,-4;4,4;-4,4" );
-			PrepareLaser( LaserOutline( top + new Vector3( -20f, 20f, 8f ), top + new Vector3( -20f, 20f, -70f ), top + new Vector3( -10f, 21f, 8f ), top + new Vector3( -10f, 21f, -70f ) ), LaserWidth, true );
+			PrepareLaser( LaserOutline( top + new Vector3( -20f, 20f, 8f ), top + new Vector3( -20f, 20f, -70f ), top + new Vector3( -10f, 21f, 8f ), top + new Vector3( -10f, 21f, -70f ) ), LaserWidth, true, FrameBudgetMs );
 			CutLaser();
 			MeasureThickness( top + Vector3.Right * 16f, Vector3.Up );
 		}
@@ -831,7 +942,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// </summary>
 	static float BlastReach( float radius, float depth ) => MathF.Max( radius * 1.5f, MathF.Abs( depth ) + radius * 0.5f ) + 4f;
 
-	void StartBlast( int id, Vector3 position, float radius, Vector3 normal, float depth, int kind, int seed )
+	void StartBlast( int id, Vector3 position, float radius, Vector3 normal, float depth, int kind, int seed, bool simple )
 	{
 		var soil = kind == KindSoil;
 		var breach = kind == KindBreach;
@@ -857,7 +968,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		var v = DestructionMath.Cross( normal, u );
 
 		// The layer that comes off around it
-		if ( kind == KindBlast && radius >= 28f )
+		if ( kind == KindBlast && radius >= 28f && !simple )
 			AddPart( rng, position, u, v, normal, radius * 1.12f, MathF.Min( radius * (0.05f + rng.NextSingle() * 0.05f), deep * 0.35f ), false, 7, 0.24f );
 
 		// The hole itself
@@ -865,7 +976,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		else AddPart( rng, position, u, v, normal, radius * (soil ? 0.98f : through ? 0.82f : 0.9f), deep, through, soil ? 9 : 7, soil ? 0.08f : 0.2f );
 
 		// Lumps off its edge
-		var lumps = kind == KindDeeper || radius < 14f ? 1 : soil || radius < 40f ? 2 : 3;
+		var lumps = simple || kind == KindDeeper || radius < 14f ? 1 : soil || radius < 40f ? 2 : 3;
 		SpawnDust( position + normal * radius * 0.3f, normal, radius );
 
 		var turn = rng.NextSingle() * DestructionMath.Tau;
@@ -1020,7 +1131,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 		if ( _blastDepth > 0f ) LightCrater( _blastPosition, _blastNormal, _blastRadius );
 		WakePhysics( _blastPosition, _blastRadius * 2f );
 		var radius = _blastRadius;
-		SpawnDebris( _blastPosition + _blastNormal * radius * 0.3f, _blastNormal, _blastMaterial, (int)MathX.Remap( radius, 8f, 64f, 5f, 18f ), MathX.Remap( radius, 8f, 64f, 2f, 5.5f ), MathX.Remap( radius, 8f, 64f, 150f, 420f ), _blastSoil );
+		SpawnDebris( _blastPosition + _blastNormal * radius * 0.3f, _blastNormal, _blastMaterial, (int)(MathX.Remap( radius, 8f, 64f, 5f, 18f ) * (IsBehind ? 0.3f : 1f)), MathX.Remap( radius, 8f, 64f, 2f, 5.5f ), MathX.Remap( radius, 8f, 64f, 150f, 420f ), _blastSoil );
 		Log.Info( $"WorldDestruction: blast {_blastId} at {_blastPosition} r={radius:0} {(_blastDepth < 0f ? $"through {-_blastDepth:0}" : $"{_blastDepth:0} deep")}, facing {_blastNormal}: cut {touched} meshes, lining {_blastFaces} faces" );
 	}
 
@@ -1597,7 +1708,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// <summary>The next laser cut in the queue, while the map around it's still being made editable.</summary>
 	DestructionVolume _laser;
 
-	bool PrepareLaser( string outline, float width, bool comesOut )
+	bool PrepareLaser( string outline, float width, bool comesOut, float budgetMs )
 	{
 		if ( _laser is null )
 		{
@@ -1607,7 +1718,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			_laser = DestructionVolume.Slab( points[0], points[1], points[2], points[3], width, comesOut );
 		}
 		foreach ( var centre in _laser.Spheres )
-			if ( !_compiled.Prepare( centre, _laser.SphereRadius + 2f, FrameBudgetMs ) ) return false;
+			if ( !_compiled.Prepare( centre, _laser.SphereRadius + 2f, budgetMs ) ) return false;
 		return true;
 	}
 
@@ -1946,6 +2057,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			{
 				if ( MathF.Abs( DestructionMath.Dot( c - corners[0], normal ) ) > 0.05f ) { flat = false; break; }
 			}
+			// Its plane passes the volume by
+			if ( flat && MathF.Abs( DestructionMath.Dot( normal, volume.Centre - corners[0] ) ) > volume.Outer + 0.1f ) continue;
 			var uvs = mesh.GetFaceTextureCoords( face );
 
 			// What's clipped: the face itself if it's flat and convex. Otherwise its triangles - in the face's
@@ -3675,7 +3788,7 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	{
 		if ( _warming ) return;
 
-		var puffs = radius > 32f ? 4 : 2;
+		var puffs = IsBehind ? 1 : radius > 32f ? 4 : 2;
 		for ( int i = 0; i < puffs; i++ )
 		{
 			var direction = (away + Vector3.Random * 0.6f).Normal;
