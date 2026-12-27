@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Destruction thumbnail</title>
+<!-- Render at 1024x1024 with headless Chrome to ../workshop_thumbnail.png. Flat colours only. -->
+<style>
+	html, body { margin: 0; padding: 0; }
+	body { width: 1024px; height: 1024px; overflow: hidden; position: relative; font-family: Bahnschrift, 'Arial Narrow', sans-serif; }
+	img { position: absolute; left: 0; top: 0; width: 1024px; height: 1024px; }
+	svg { position: absolute; left: 0; top: 0; }
+	.bar { position: absolute; left: 0; right: 0; top: 0; height: 200px; background: #D9201A; }
+	.title { font-size: 188px; font-weight: 700; font-stretch: condensed; }
+	.corner { font-weight: 700; font-stretch: condensed; }
+</style>
+</head>
+<body>
+	<img src="shot.png">
+	<div class="bar"></div>
+	<svg width="1024" height="1024" viewBox="0 0 1024 1024">
+		<defs>
+			<text id="word" class="title" x="512" y="168" text-anchor="middle" textLength="956" lengthAdjust="spacing" fill="#fff">DESTRUCTION</text>
+			<mask id="rest" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="300"><rect width="1024" height="300" fill="#fff"/><g id="holes" fill="#000" stroke="#000" stroke-width="5"></g></mask>
+			<g id="corner" class="corner">
+				<text x="36" y="872" font-size="92" textLength="328" lengthAdjust="spacing">BLOW UP</text>
+				<text x="34" y="986" font-size="146" textLength="332" lengthAdjust="spacing">MAPS</text>
+			</g>
+		</defs>
+		<g transform="translate(-5 0)"><use href="#word" mask="url(#rest)"/><g id="bits"></g></g>
+		<!-- All outlines first, then the letters, so no outline cuts into the letter next to it. -->
+		<g fill="#fff" stroke="#fff" stroke-width="28" stroke-linejoin="round"><use href="#corner"/></g>
+		<use href="#corner" fill="#D9201A"/>
+	</svg>
+<script>
+// Pieces broken off the first and last letters: each is cut out of the word and drawn again a bit further away.
+// [ outline, move x, move y, turn ]
+const PIECES = [
+	[ "952,10 1020,10 1020,78 976,96 966,82 952,88", 9, -4, 11 ],
+	[ "0,126 58,142 68,156 86,162 92,200 0,200", -7, 8, 10 ],
+];
+const NS = "http://www.w3.org/2000/svg";
+const make = ( name, at, to ) => { const e = document.createElementNS( NS, name ); for ( const k in at ) e.setAttribute( k, at[k] ); to.appendChild( e ); return e; };
+PIECES.forEach( ( [ points, x, y, turn ], i ) => {
+	make( "polygon", { points }, document.getElementById( "holes" ) );
+	const p = points.split( " " ).map( s => s.split( "," ).map( Number ) );
+	const cx = p.reduce( ( a, b ) => a + b[0], 0 ) / p.length, cy = p.reduce( ( a, b ) => a + b[1], 0 ) / p.length;
+	make( "polygon", { points }, make( "clipPath", { id: "p" + i }, document.querySelector( "defs" ) ) );
+	const g = make( "g", { transform: `translate(${x} ${y}) rotate(${turn} ${cx} ${cy})` }, document.getElementById( "bits" ) );
+	make( "use", { href: "#word", "clip-path": `url(#p${i})` }, g );
+} );
+</script>
+</body>
+</html>
