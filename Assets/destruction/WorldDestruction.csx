@@ -833,17 +833,27 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	/// <summary>
 	/// Scripts are compiled the first time each method runs, which made the first hole hitch for most of a
 	/// second. So while the map's loading in, punch a bullet hole and blow a crater into a box of our own far
-	/// below the map, then throw it away.
+	/// below the map, then throw it away. Once is enough: on the next map the scripts are still compiled.
 	/// </summary>
 	void WarmUp()
 	{
+		try
+		{
+			MakeRocks();
+			EarthMaterial();
+		}
+		catch ( Exception e )
+		{
+			Log.Warning( $"WorldDestruction: making rubble failed: {e.Message}" );
+		}
+		if ( _warmUps.Count > 0 ) return;
+		_warmUps.Add( true );
+
 		GameObject scratch = null;
 		MeshComponent mc = null;
 		_warming = true;
 		try
 		{
-			MakeRocks();
-			EarthMaterial();
 			scratch = new GameObject( true, "destruction warm-up" );
 			scratch.Flags |= GameObjectFlags.NotSaved;
 			scratch.NetworkMode = NetworkMode.Never;
@@ -888,6 +898,8 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 	}
 
 	bool _warming;
+	/// <summary>Has something in it once the scripts have been warmed up. (Empty again after a hotload, which is right.)</summary>
+	static readonly List<bool> _warmUps = new();
 
 	/// <summary>
 	/// A closed box, for the warm-up.
@@ -1717,6 +1729,9 @@ public sealed class WorldDestruction : GameObjectSystem, Global.IExplosionEvents
 			for ( int i = 0; i < 4; i++ ) points[i] = new Vector3( numbers[i * 3].ToFloat(), numbers[i * 3 + 1].ToFloat(), numbers[i * 3 + 2].ToFloat() );
 			_laser = DestructionVolume.Slab( points[0], points[1], points[2], points[3], width, comesOut );
 		}
+		// (The warm-up only cuts its own box. Asking for the map here would list all of it, on every map, with
+		// destruction still off.)
+		if ( _warming ) return true;
 		foreach ( var centre in _laser.Spheres )
 			if ( !_compiled.Prepare( centre, _laser.SphereRadius + 2f, budgetMs ) ) return false;
 		return true;

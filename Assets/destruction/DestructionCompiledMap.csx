@@ -742,6 +742,8 @@ public sealed class DestructionCompiledMap
 	/// </summary>
 	public void MakePieces( string names )
 	{
+		// None, for someone who joins where nothing has been cut: then the map doesn't have to be listed
+		if ( names == "" ) return;
 		RealTimeSince timer = 0;
 		if ( Count == 0 || !Read( timer, DestructionMath.Huge ) ) return;
 
